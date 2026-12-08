@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Antigravity WhatsApp Control Panel</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">AGY</span>
+      <div>
+        <h1>Antigravity WhatsApp Bridge</h1>
+        <div class="status-row">
+          <span id="waStatusPill" class="pill pill-muted">WhatsApp: disconnected</span>
+          <span id="bridgeStatusPill" class="pill pill-muted">Bridge: on</span>
+          <span id="collatorStatusPill" class="pill pill-muted">Collator: on</span>
+        </div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <input id="adminTokenInput" type="password" placeholder="Admin Token (if set)" title="Optional WEB_ADMIN_TOKEN" />
+      <button id="readmeBtn" class="btn btn-primary" type="button">README</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="connection">Connection &amp; Bridge</button>
+    <button class="tab" data-tab="chat">Direct Chat</button>
+    <button class="tab" data-tab="collator">Group Lists &amp; Collator</button>
+    <button class="tab" data-tab="calls">Calls &amp; Auto-Reject</button>
+    <button class="tab" data-tab="backup">Backup Group URLs</button>
+    <button class="tab" data-tab="settings">Settings &amp; Console</button>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: CONNECTION & BRIDGE -->
+    <section id="tab-connection" class="tab-panel active">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Local WhatsApp (QR / Linked Devices)</h2>
+          <p class="muted">Connect your personal WhatsApp account locally via QR code—no Meta/Twilio account or public tunnel needed.</p>
+          <div class="btn-row">
+            <button id="connectWaBtn" class="btn btn-primary">Connect &amp; Show QR</button>
+            <button id="disconnectWaBtn" class="btn btn-danger">Disconnect</button>
+          </div>
+          <div id="qrBox" class="qr-box hidden">
+            <p>Scan in <strong>WhatsApp → Settings → Linked Devices → Link a Device</strong>:</p>
+            <img id="qrImg" alt="WhatsApp QR Code" />
+          </div>
+          <div class="toggles">
+            <label class="toggle-item">
+              <input id="bridgeToggle" type="checkbox" checked />
+              <span>Enable Local Antigravity Chat Bridge (DMs &amp; Message Yourself)</span>
+            </label>
+            <label class="toggle-item">
+              <input id="collatorToggle" type="checkbox" checked />
+              <span>Enable Group Auto-Collator</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Cloud Webhook Bridge &amp; Live Activity</h2>
+          <div id="webhookInfo" class="info-box">Loading status...</div>
+          <h3>Live Activity</h3>
+          <div id="activityFeed" class="feed"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: DIRECT WHATSAPP CHAT -->
+    <section id="tab-chat" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h2>Select Group or Contact</h2>
+            <button id="chatLoadBtn" class="btn btn-secondary" type="button">Load Chats</button>
+          </div>
+          <input id="directChatFilter" type="text" placeholder="Filter groups or contacts..." />
+          <select id="directChatSelect" size="10" class="mt-sm"></select>
+          <div class="inline-form">
+            <input id="directManualTarget" type="text" placeholder="Or enter phone (15551234567) or JID" />
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Send WhatsApp Message</h2>
+          <p id="directChatTargetLabel" class="muted">Select a chat or enter a phone/JID on the left.</p>
+          <div id="directChatHistory" class="stream-box"></div>
+          <div class="inline-form">
+            <input id="directMsgInput" type="text" placeholder="Type a WhatsApp message..." />
+            <button id="directSendBtn" class="btn btn-primary" type="button">Send</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: GROUP LISTS & COLLATOR -->
+    <section id="tab-collator" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h2>1. Curate Group Lists</h2>
+            <button id="loadGroupsBtn" class="btn btn-secondary">Load Joined Groups</button>
+          </div>
+          <div class="inline-form">
+            <input id="newListNameInput" type="text" placeholder="New list name (e.g. Work Alerts)" />
+            <button id="createListBtn" class="btn btn-primary">Create List</button>
+          </div>
+
+          <!-- One-at-a-time wizard -->
+          <div id="groupWizard" class="wizard hidden">
+            <div class="wizard-header">
+              <span id="wizardProgress" class="muted">Group 1 of 1</span>
+              <button id="closeWizardBtn" class="btn btn-sm">Close Wizard</button>
+            </div>
+            <h3 id="wizardGroupName">Group Name</h3>
+            <p id="wizardGroupJid" class="mono muted"></p>
+            <div class="inline-form">
+              <select id="wizardListSelect"></select>
+              <button id="wizardAddBtn" class="btn btn-primary">Add &amp; Next</button>
+              <button id="wizardSkipBtn" class="btn btn-secondary">Skip</button>
+            </div>
+          </div>
+
+          <div id="savedListsContainer" class="stack"></div>
+        </div>
+
+        <div class="card">
+          <h2>2. Configure Trigger Rules</h2>
+          <div class="form-group">
+            <label>Target Group List</label>
+            <select id="ruleListSelect"></select>
+          </div>
+          <div class="form-group">
+            <label>Actions to Trigger</label>
+            <div id="actionCheckboxes" class="checkbox-grid"></div>
+          </div>
+          <div id="actionOptionsBox" class="stack"></div>
+
+          <div class="form-group">
+            <label>Receivers (for forward / digest / agy_reply)</label>
+            <div class="btn-row">
+              <button id="loadChatsBtn" class="btn btn-secondary" type="button">Load Existing Chats</button>
+            </div>
+            <input id="chatFilterInput" type="text" placeholder="Filter existing chats..." />
+            <select id="existingChatsSelect" multiple size="5"></select>
+            <div class="inline-form">
+              <input id="manualReceiverInput" type="text" placeholder="Or enter phone (15551234567) / JID" />
+              <button id="addManualReceiverBtn" class="btn btn-secondary" type="button">Add</button>
+            </div>
+            <div id="selectedReceivers" class="chips"></div>
+          </div>
+
+          <button id="saveRuleBtn" class="btn btn-primary">Save Trigger Rule</button>
+
+          <h3>Active Rules</h3>
+          <div id="rulesContainer" class="stack"></div>
+        </div>
+      </div>
+
+      <div class="card mt-md">
+        <div class="card-header">
+          <h2>3. Live Collated List Stream (Arrival Order)</h2>
+          <div class="inline-form" style="margin: 0;">
+            <select id="streamListSelect"></select>
+            <button id="editStreamListBtn" class="btn btn-secondary btn-sm hidden" type="button">Edit List</button>
+            <label class="toggle-item" style="white-space: nowrap;">
+              <input id="streamAutoScrollToggle" type="checkbox" />
+              <span>Auto-scroll</span>
+            </label>
+            <button id="syncStreamBtn" class="btn btn-sm" type="button">Sync Now</button>
+            <button id="clearStreamBtn" class="btn btn-sm" type="button">Clear View</button>
+          </div>
+        </div>
+        <div id="listStreamBox" class="stream-box">
+          <p class="muted">Select a group list above to stream all incoming messages from its groups in arrival order.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: CALLS & AUTO-REJECT -->
+    <section id="tab-calls" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Incoming Call Rules &amp; Auto-Reply</h2>
+          <div class="toggles">
+            <label class="toggle-item">
+              <input id="callAutoReject" type="checkbox" />
+              <span>Enable Auto-Reject for Incoming Calls</span>
+            </label>
+          </div>
+          <label class="mt-sm">Auto-Reject Scope
+            <select id="callRejectScope">
+              <option value="all">All incoming calls</option>
+              <option value="specific">Only specific numbers (below)</option>
+              <option value="except_allowed">All except ALLOWED_SENDERS</option>
+            </select>
+          </label>
+          <label class="mt-sm">Specific Numbers (comma-separated, digits)
+            <input id="callSpecificNumbers" type="text" placeholder="15551234567, 15559876543" />
+          </label>
+
+          <div class="toggles">
+            <label class="toggle-item">
+              <input id="callQuietEnabled" type="checkbox" />
+              <span>Only Auto-Reject During Quiet Hours</span>
+            </label>
+          </div>
+          <div class="inline-form">
+            <input id="callQuietStart" type="time" value="22:00" />
+            <span>to</span>
+            <input id="callQuietEnd" type="time" value="07:00" />
+          </div>
+
+          <div class="toggles">
+            <label class="toggle-item">
+              <input id="callAutoReply" type="checkbox" />
+              <span>Send Automatic Text Reply When Rejecting</span>
+            </label>
+          </div>
+          <label class="mt-sm">Reply Source
+            <select id="callReplyMode">
+              <option value="builtin">Built-in Preset</option>
+              <option value="custom">Custom Message</option>
+            </select>
+          </label>
+          <label class="mt-sm">Built-in Preset
+            <select id="callBuiltinSelect"></select>
+          </label>
+          <label class="mt-sm">Custom Reply Message
+            <textarea id="callCustomReply" rows="3" placeholder="Enter your custom auto-reply message..."></textarea>
+          </label>
+
+          <div class="toggles">
+            <label class="toggle-item">
+              <input id="callForwardMissed" type="checkbox" />
+              <span>Forward Missed / Rejected Call Alerts to Other Chats</span>
+            </label>
+          </div>
+          <div class="btn-row">
+            <button id="callLoadChatsBtn" class="btn btn-secondary btn-sm" type="button">Load Existing Chats</button>
+          </div>
+          <select id="callChatsSelect" multiple size="4"></select>
+          <div class="inline-form">
+            <input id="callManualForward" type="text" placeholder="Or enter phone / JID to forward alerts" />
+            <button id="callAddForwardBtn" class="btn btn-secondary btn-sm" type="button">Add</button>
+          </div>
+          <div id="callForwardChips" class="chips"></div>
+
+          <button id="saveCallConfigBtn" class="btn btn-primary mt-sm" type="button">Save Call Settings</button>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Call History &amp; Alerts</h2>
+            <button id="refreshCallsBtn" class="btn btn-sm" type="button">Refresh</button>
+          </div>
+          <div id="callHistoryList" class="stack mt-sm"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: BACKUP GROUP URLS -->
+    <section id="tab-backup" class="tab-panel">
+      <div class="card">
+        <h2>Backup Joined Group Invite URLs (.txt)</h2>
+        <p class="muted">
+          Exports <code>https://chat.whatsapp.com/...</code> invite URLs (one per line) for all joined groups where you have admin permission.
+        </p>
+        <div class="btn-row">
+          <button id="exportLinksBtn" class="btn btn-primary">Export Group URLs</button>
+          <a id="downloadLinksBtn" class="btn btn-secondary hidden" href="/api/export-links/download" download="group_links.txt">Download group_links.txt</a>
+        </div>
+        <p id="exportSummary" class="muted"></p>
+        <pre id="exportPreview" class="code-box hidden"></pre>
+      </div>
+    </section>
+
+    <!-- TAB 4: SETTINGS & CONSOLE -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Environment Settings (.env)</h2>
+          <form id="configForm" class="stack"></form>
+          <button id="saveConfigBtn" class="btn btn-primary" type="button">Save .env Settings</button>
+        </div>
+
+        <div class="stack">
+          <div class="card">
+            <h2>Test Antigravity (agy)</h2>
+            <div class="inline-form">
+              <input id="agyTestPrompt" type="text" placeholder="Send a test prompt to agy..." />
+              <button id="agyTestBtn" class="btn btn-primary">Run</button>
+            </div>
+            <pre id="agyTestOutput" class="code-box hidden"></pre>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Active Sessions (sessions.json)</h2>
+              <button id="refreshSessionsBtn" class="btn btn-sm">Refresh</button>
+            </div>
+            <div id="sessionsContainer" class="stack"></div>
+          </div>
+
+          <div class="card">
+            <h2>Server Logs</h2>
+            <div id="logFeed" class="feed"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- EDIT GROUP LIST MODAL -->
+  <div id="editListModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="editListTitle">
+    <div class="modal-backdrop" id="editListBackdrop"></div>
+    <div class="modal-content" style="width: min(560px, 92vw);">
+      <div class="modal-header">
+        <h2 id="editListTitle">Edit Group List</h2>
+        <button id="editListCancelTopBtn" class="btn btn-sm" type="button">Cancel</button>
+      </div>
+      <div class="stack" style="padding: 1.2rem;">
+        <input id="editListFilter" type="text" placeholder="Filter groups by name or JID..." />
+        <div id="editListChecklist" class="stream-box checkbox-grid" style="height: 320px;"></div>
+        <div class="btn-row" style="justify-content: flex-end;">
+          <button id="editListCancelBtn" class="btn btn-secondary" type="button">Cancel</button>
+          <button id="editListSaveBtn" class="btn btn-primary" type="button">Save</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- INCOMING CALL POPUP MODAL -->
+  <div id="callPopupModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="callPopupTitle">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content" style="width: min(520px, 92vw);">
+      <div class="modal-header">
+        <h2 id="callPopupTitle">Incoming WhatsApp Call</h2>
+        <span id="callPopupStatus" class="pill pill-warn">Ringing</span>
+      </div>
+      <div class="stack" style="padding: 1.2rem;">
+        <div><strong>Caller:</strong> <span id="callPopupName"></span></div>
+        <div><strong>Number:</strong> <span id="callPopupNumber" class="mono"></span></div>
+        <div class="muted mono">Call ID: <span id="callPopupId"></span></div>
+
+        <label>Built-in Reply Preset
+          <select id="popupBuiltinReply"></select>
+        </label>
+        <label>Or Custom Reply Message
+          <textarea id="popupCustomReply" rows="2" placeholder="Optional custom message (overrides preset if filled)..."></textarea>
+        </label>
+
+        <div class="btn-row">
+          <button id="popupRejectBtn" class="btn btn-danger" type="button">Reject Call</button>
+          <button id="popupRejectReplyBtn" class="btn btn-primary" type="button">Reject &amp; Send Reply</button>
+          <button id="popupReplyOnlyBtn" class="btn btn-secondary" type="button">Send Text Only</button>
+          <button id="popupForwardBtn" class="btn btn-secondary" type="button">Forward Alert</button>
+          <button id="popupDismissBtn" class="btn btn-sm" type="button">Dismiss</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- README MODAL -->
+  <div id="readmeModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="readmeTitle">
+    <div class="modal-backdrop" id="readmeBackdrop"></div>
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 id="readmeTitle">Documentation &amp; Setup Guide (README)</h2>
+        <button id="closeReadmeBtn" class="btn btn-sm" type="button">Close</button>
+      </div>
+      <div id="readmeBody" class="markdown-body">Loading README...</div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

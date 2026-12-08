@@ -1,0 +1,24 @@
+# Virtual environment & caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets & local runtime state (NEVER commit)
+.env
+*.sqlite3
+*.sqlite3-*
+*.bak.*
+sessions.json
+collator_config.json
+call_config.json
+collated_messages.jsonl
+group_links.txt
+media_cache/
+
+# Android build artifacts
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk

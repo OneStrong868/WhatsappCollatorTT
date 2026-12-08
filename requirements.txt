@@ -1,0 +1,9 @@
+fastapi>=0.115.0
+uvicorn>=0.32.0
+httpx>=0.28.0
+python-dotenv>=1.0.1
+python-multipart>=0.0.18
+pytest>=8.3.0
+neonize>=0.12.0
+qrcode>=8.0
+
