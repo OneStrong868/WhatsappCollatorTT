@@ -48,6 +48,7 @@ class Settings:
 
     port: int
     session_db_path: Path
+    media_cache_max_mb: int = 200
 
 
 def load_settings(env_file: str | Path | None = None) -> Settings:
@@ -84,4 +85,5 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
         agy_timeout_seconds=int(os.getenv("AGY_TIMEOUT_SECONDS", "180")),
         port=int(os.getenv("PORT", "8000")),
         session_db_path=session_db,
+        media_cache_max_mb=max(1, int(os.getenv("MEDIA_CACHE_MAX_MB", "200"))),
     )

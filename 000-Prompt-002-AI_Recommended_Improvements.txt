@@ -1,0 +1,15 @@
+Review the existing WhatsApp Collator project (Python web control panel + native Android app) and implement the following high-impact improvements:
+
+1. **Android App Improvements**:
+   - **Persist Live Stream & Direct Chat History**: Store `CollatedMessage` items in SQLite/Room instead of in-memory `StateFlow` only, so the Live Collated Stream and Direct Chat history survive app restarts.
+   - **Playable Audio, Video & Document Viewer in Live Stream**: Currently the Android Live Stream renders inline images (`AsyncImage`); add tap-to-play/open support for audio/voice notes, videos, and documents using `FileProvider` + `Intent.ACTION_VIEW` (or inline ExoPlayer/MediaPlayer).
+   - **One-Tap "Reset & Re-link WhatsApp" Button**: Add a button on the Connect tab that stops the service, deletes `whatsapp_android.db` and `known_groups.json`, and restarts pairing cleanly—useful when re-syncing all groups via `HistorySync`.
+   - **Include Gradle Wrapper (`gradlew` / `gradlew.bat`)**: Commit the Gradle wrapper in `android/` so anyone cloning the repo can build the APK without installing Gradle manually.
+
+2. **Web Control Panel & Python Backend Improvements**:
+   - **Media Cache Pruning & Disk Limit**: Add automatic oldest-first pruning to `media_cache/` in `wa_service.py` (matching the Android app's `maxMediaCacheMb` setting) so long-running servers don't fill up disk.
+   - **HistorySync Support in Web Version**: Handle `HistorySyncEv` in `wa_service.py` to populate `recent_group_messages` with missed messages from while the server was offline.
+   - **`.venv` Wrapper Launchers (`start_server.bat` / `start_server.sh`)**: Add simple launcher scripts that automatically invoke `.venv\Scripts\python.exe server.py` (Windows) and `.venv/bin/python server.py` (Linux) so users never hit `ModuleNotFoundError` from global Python.
+   - **Direct Chat History Persistence**: Persist recent direct chat messages in `server.py` / `wa_service.py` so switching chats or refreshing the browser doesn't clear the Direct Chat view.
+
+Run `pytest -v` and rebuild `app-debug.apk` after all changes to verify zero regressions.

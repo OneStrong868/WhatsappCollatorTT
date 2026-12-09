@@ -17,19 +17,28 @@ from typing import Any, AsyncIterator
 
 import qrcode
 from neonize.client import NewClient
-from neonize.events import CallOfferEv, CallTerminateEv, ConnectedEv, DisconnectedEv, MessageEv, QREv
+from neonize.events import (
+    CallOfferEv,
+    CallTerminateEv,
+    ConnectedEv,
+    DisconnectedEv,
+    HistorySyncEv,
+    MessageEv,
+    QREv,
+)
 from neonize.utils.jid import Jid2String, build_jid
 
 from agy_runner import AgyRunner
 from call_store import CallStore
 from collator_store import ChatTarget, CollatorStore
-from config import Settings, normalize_phone
+from config import Settings, _parse_bool, normalize_phone
 from export_group_links import collect_and_write_group_links
 from group_collator import collect_existing_chats
 from local_whatsapp import (
     MAX_WHATSAPP_CHARS,
     extract_neonize_media_info,
     extract_neonize_text,
+    extract_proto_text,
     should_process_local_message,
 )
 from session_store import DedupeCache, SessionStore
@@ -57,11 +66,11 @@ class EventBus:
         self.recent_logs: deque[dict[str, Any]] = deque(maxlen=100)
         self.recent_group_messages: deque[dict[str, Any]] = deque(maxlen=300)
 
-    def publish(self, event_type: str, data: dict[str, Any]) -> None:
+    def publish(self, event_type: str, data: dict[str, Any], *, timestamp: str | None = None) -> None:
         payload = {
             "type": event_type,
             "data": data,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": timestamp or datetime.now(timezone.utc).isoformat(),
         }
         if event_type == "activity":
             self.recent_activity.appendleft(payload)
@@ -76,7 +85,7 @@ class EventBus:
             if not loop.is_closed():
                 loop.call_soon_threadsafe(queue.put_nowait, payload)
 
-    async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
+    async def subscribe(self, heartbeat_seconds: float = 15.0) -> AsyncIterator[dict[str, Any] | None]:
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         entry = (loop, queue)
@@ -84,7 +93,10 @@ class EventBus:
             self._subscribers.add(entry)
         try:
             while True:
-                yield await queue.get()
+                try:
+                    yield await asyncio.wait_for(queue.get(), timeout=heartbeat_seconds)
+                except asyncio.TimeoutError:
+                    yield None
         finally:
             with self._lock:
                 self._subscribers.discard(entry)
@@ -112,6 +124,11 @@ class WhatsAppService:
         self.db_path = Path(os.getenv("LOCAL_WA_DB_PATH", "whatsapp_local.sqlite3"))
         self.media_dir = Path(os.getenv("MEDIA_CACHE_DIR", "media_cache"))
         self.media_dir.mkdir(parents=True, exist_ok=True)
+        max_mb = max(1, int(os.getenv("MEDIA_CACHE_MAX_MB", str(getattr(settings, "media_cache_max_mb", 200)))))
+        self.media_cache_max_bytes = max_mb * 1024 * 1024
+        self.direct_history_path = Path(os.getenv("DIRECT_HISTORY_PATH", "direct_messages.json"))
+        self._direct_lock = threading.Lock()
+        self.direct_history: dict[str, list[dict[str, Any]]] = self._load_direct_history()
         self.allow_self_chat = os.getenv("LOCAL_ALLOW_SELF_CHAT", "true").strip().lower() in {
             "1",
             "true",
@@ -121,7 +138,7 @@ class WhatsAppService:
         self.state: str = "disconnected"  # disconnected | connecting | qr_ready | connected
         self.last_qr_data_url: str | None = None
         self.last_error: str | None = None
-        self.bridge_enabled: bool = True
+        self.bridge_enabled: bool = _parse_bool(os.getenv("BRIDGE_ENABLED"), False)
         self.collator_enabled: bool = True
 
         self.seen_ids = DedupeCache()
@@ -273,7 +290,7 @@ class WhatsAppService:
                 return
 
             src = event.Info.MessageSource
-            text = extract_neonize_text(event, include_media_placeholders=src.IsGroup)
+            text = extract_neonize_text(event, include_media_placeholders=True)
             if not text:
                 return
 
@@ -290,7 +307,8 @@ class WhatsAppService:
                 )
             else:
                 chat_jid = Jid2String(src.Chat)
-                sender_name = event.Info.Pushname or f"+{src.Sender.User}"
+                sender_name = "Me" if src.IsFromMe else (event.Info.Pushname or f"+{src.Sender.User}")
+                self.record_direct_message(chat_jid, sender_name, text, src.IsFromMe)
                 self.bus.publish(
                     "direct_message",
                     {
@@ -317,6 +335,12 @@ class WhatsAppService:
                     self._handle_local_bridge(c, src.Chat, chat_user, text),
                     self._worker_loop,
                 )
+
+        @client.event(HistorySyncEv)
+        def on_history_sync(c: NewClient, event: HistorySyncEv) -> None:
+            added = self.process_history_sync(c, event)
+            if added:
+                self._emit_log("INFO", f"Synced {added} missed message(s) from WhatsApp history.")
 
     def _require_connected(self) -> NewClient:
         if self._client is None or self.state != "connected":
@@ -352,7 +376,167 @@ class WhatsAppService:
             resp = client.send_message(target_jid, chunk)
             if getattr(resp, "ID", ""):
                 self.sent_ids.add_if_new(resp.ID)
+        canonical_jid = Jid2String(target_jid)
+        self.record_direct_message(canonical_jid, "Me", text, True)
         self.bus.publish("activity", {"kind": "direct_send", "sender": jid_str, "text": text})
+
+    def prune_media_cache(self, max_bytes: int | None = None) -> int:
+        """Delete oldest cached media files when total size exceeds max_bytes."""
+        limit = self.media_cache_max_bytes if max_bytes is None else max(0, max_bytes)
+        if not self.media_dir.exists():
+            return 0
+        entries: list[tuple[float, int, Path]] = []
+        total_size = 0
+        for p in self.media_dir.iterdir():
+            if not p.is_file():
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            entries.append((st.st_mtime, st.st_size, p))
+            total_size += st.st_size
+        if total_size <= limit:
+            return 0
+        entries.sort(key=lambda item: item[0])
+        removed = 0
+        for _mtime, size, path in entries:
+            if total_size <= limit:
+                break
+            try:
+                path.unlink()
+                total_size -= size
+                removed += 1
+            except OSError:
+                pass
+        if removed:
+            self._emit_log("INFO", f"Pruned {removed} old cached media file(s) from {self.media_dir}.")
+        return removed
+
+    def _load_direct_history(self) -> dict[str, list[dict[str, Any]]]:
+        if not self.direct_history_path.exists():
+            return {}
+        try:
+            raw = json.loads(self.direct_history_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): list(v)[-200:] for k, v in raw.items() if isinstance(v, list)}
+        except (OSError, json.JSONDecodeError):
+            pass
+        return {}
+
+    def _save_direct_history(self) -> None:
+        try:
+            tmp = self.direct_history_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.direct_history, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.direct_history_path)
+        except OSError as exc:
+            logger.debug("Failed saving direct history: %s", exc)
+
+    def record_direct_message(
+        self,
+        chat_jid: str,
+        sender: str,
+        text: str,
+        is_from_me: bool,
+        *,
+        timestamp: str | None = None,
+    ) -> None:
+        if not chat_jid or not text:
+            return
+        entry = {
+            "sender": sender,
+            "text": text,
+            "is_from_me": bool(is_from_me),
+            "timestamp": timestamp or datetime.now(timezone.utc).isoformat(),
+        }
+        with self._direct_lock:
+            hist = self.direct_history.setdefault(chat_jid, [])
+            hist.append(entry)
+            if len(hist) > 200:
+                self.direct_history[chat_jid] = hist[-200:]
+            self._save_direct_history()
+
+    def get_direct_history(self, chat_jid: str) -> list[dict[str, Any]]:
+        if chat_jid.endswith("@g.us"):
+            return [
+                {
+                    "sender": m.get("data", {}).get("sender", ""),
+                    "text": m.get("data", {}).get("text", ""),
+                    "is_from_me": False,
+                    "timestamp": m.get("timestamp", ""),
+                }
+                for m in self.bus.recent_group_messages
+                if m.get("data", {}).get("group_jid") == chat_jid
+            ]
+        with self._direct_lock:
+            return list(self.direct_history.get(chat_jid, []))
+
+    def process_history_sync(self, client: NewClient | None, event: HistorySyncEv) -> int:
+        """Populate missed group/direct messages from a WhatsApp HistorySyncEv."""
+        added = 0
+        data = getattr(event, "Data", None)
+        if data is None:
+            return 0
+        for conv in getattr(data, "conversations", []):
+            chat_jid = getattr(conv, "ID", "") or ""
+            if not chat_jid or chat_jid == "status@broadcast":
+                continue
+            is_group = chat_jid.endswith("@g.us")
+            group_name = getattr(conv, "name", "") or getattr(conv, "displayName", "") or ""
+            if is_group:
+                if group_name:
+                    self.group_names[chat_jid] = group_name
+                else:
+                    group_name = self.group_names.get(chat_jid, chat_jid)
+
+            items: list[tuple[int, str, str, str, bool]] = []
+            for hs_msg in getattr(conv, "messages", []):
+                wmi = getattr(hs_msg, "message", None)
+                if wmi is None:
+                    continue
+                key = getattr(wmi, "key", None)
+                msg_id = getattr(key, "ID", "") if key is not None else ""
+                if not msg_id or not self.seen_ids.add_if_new(msg_id) or self.sent_ids.contains(msg_id):
+                    continue
+                proto_msg = getattr(wmi, "message", None)
+                text = extract_proto_text(proto_msg, include_media_placeholders=is_group)
+                if not text:
+                    continue
+                ts = int(getattr(wmi, "messageTimestamp", 0) or 0)
+                is_from_me = bool(getattr(key, "fromMe", False)) if key is not None else False
+                participant = getattr(key, "participant", "") if key is not None else ""
+                sender_name = (
+                    "Me"
+                    if is_from_me
+                    else (getattr(wmi, "pushName", "") or participant or ("Member" if is_group else chat_jid))
+                )
+                items.append((ts, msg_id, sender_name, text, is_from_me))
+
+            items.sort(key=lambda it: it[0])
+            for ts, msg_id, sender_name, text, is_from_me in items:
+                iso_ts = (
+                    datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+                    if ts > 0
+                    else datetime.now(timezone.utc).isoformat()
+                )
+                if is_group:
+                    self.bus.publish(
+                        "group_message",
+                        {
+                            "msg_id": msg_id,
+                            "group_jid": chat_jid,
+                            "group_name": group_name,
+                            "sender": sender_name,
+                            "text": text,
+                            "media_url": None,
+                            "media_kind": None,
+                        },
+                        timestamp=iso_ts,
+                    )
+                else:
+                    self.record_direct_message(chat_jid, sender_name, text, is_from_me, timestamp=iso_ts)
+                added += 1
+        return added
 
     def _resolve_caller_name(self, client: NewClient, call_from: Any, caller_digits: str) -> str:
         try:
@@ -508,10 +692,24 @@ class WhatsAppService:
                 client.send_video, target_jid, media_bytes, caption=header_caption
             )
         elif kind == "audio":
+            from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import AudioMessage, Message
+
             await self._send_text(client, target_jid, header_caption)
-            resp = await asyncio.to_thread(
-                client.send_audio, target_jid, media_bytes, ptt=bool(media_info.get("ptt", False))
+            upload = await asyncio.to_thread(client.upload, media_bytes)
+            audio_msg = Message(
+                audioMessage=AudioMessage(
+                    URL=upload.url,
+                    seconds=int(media_info.get("seconds", 0)),
+                    directPath=upload.DirectPath,
+                    fileEncSHA256=upload.FileEncSHA256,
+                    fileLength=upload.FileLength,
+                    fileSHA256=upload.FileSHA256,
+                    mediaKey=upload.MediaKey,
+                    mimetype=media_info.get("mimetype", "audio/ogg; codecs=opus"),
+                    PTT=bool(media_info.get("ptt", False)),
+                )
             )
+            resp = await asyncio.to_thread(client.send_message, target_jid, audio_msg)
         elif kind == "document":
             resp = await asyncio.to_thread(
                 client.send_document,
@@ -549,6 +747,7 @@ class WhatsAppService:
                 safe_id = "".join(ch for ch in msg_id if ch.isalnum() or ch in "-_") or "media"
                 fname = f"{safe_id}{media_info.get('ext', '.bin')}"
                 (self.media_dir / fname).write_bytes(media_bytes)
+                self.prune_media_cache()
                 media_url = f"/api/media/{fname}"
 
         self.bus.publish(

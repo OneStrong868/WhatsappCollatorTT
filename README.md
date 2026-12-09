@@ -93,10 +93,19 @@ Watches specific lists of WhatsApp groups and automatically triggers actions whe
 
 ## 3. Run the Web Control Panel & Webhook Server
 
-Start the unified FastAPI server:
-```powershell
-.\.venv\Scripts\python.exe server.py
-```
+Start the unified FastAPI server using the `.venv` launcher:
+- **Windows:** Double-click `start_server.bat` or run `.\start_server.bat`
+- **Linux/macOS:** Run `./start_server.sh`
+- **Manual:**
+  ```powershell
+  .\.venv\Scripts\python.exe server.py
+  ```
+
+### Run Automatically on Windows Boot / Startup
+Run `install_windows_startup.bat` to register a Windows Task Scheduler job (`WhatsAppCollatorServer`) that launches `start_server.bat` automatically:
+- **Standard (double-click):** Registers the server to start automatically when you log on to Windows (no Administrator privileges required).
+- **Pre-login boot:** Right-click `install_windows_startup.bat` -> **Run as administrator** to register it as an `AtStartup` task running at Windows boot before logon.
+- **Uninstall:** Run `.\install_windows_startup.bat uninstall` in a terminal to remove the scheduled task.
 
 Open **`http://127.0.0.1:8000`** in your browser to access the full **Web Control Panel**:
 - **Connection & Bridge**: Connect local WhatsApp via live QR code, toggle the Local Antigravity Bridge, and monitor Meta/Twilio webhooks & live activity.

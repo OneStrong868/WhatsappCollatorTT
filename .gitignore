@@ -13,12 +13,6 @@ sessions.json
 collator_config.json
 call_config.json
 collated_messages.jsonl
+direct_messages.json
 group_links.txt
 media_cache/
-
-# Android build artifacts
-android/.gradle/
-android/build/
-android/app/build/
-android/local.properties
-*.apk

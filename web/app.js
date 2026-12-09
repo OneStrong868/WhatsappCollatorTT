@@ -429,10 +429,32 @@ function getDirectTarget() {
 
 function appendDirectChatRow(line) {
   const box = $("directChatHistory");
+  if (box.querySelector("p.muted")) box.innerHTML = "";
   const row = document.createElement("div");
   row.className = "feed-entry";
   row.textContent = line;
   box.appendChild(row);
+  box.scrollTop = box.scrollHeight;
+}
+
+async function loadDirectChatHistory(jid) {
+  const box = $("directChatHistory");
+  box.innerHTML = "";
+  if (!jid) return;
+  try {
+    const data = await api(`/api/whatsapp/direct/${encodeURIComponent(jid)}`);
+    const msgs = data.messages || [];
+    if (!msgs.length) {
+      box.innerHTML = '<p class="muted">No saved messages for this chat yet.</p>';
+      return;
+    }
+    msgs.forEach((m) => {
+      const who = m.is_from_me ? "Me" : (m.sender || jid);
+      appendDirectChatRow(`${who}: ${m.text}`);
+    });
+  } catch (e) {
+    box.innerHTML = `<p class="muted">${escapeHtml(e.message)}</p>`;
+  }
 }
 
 function renderDirectChatsSelect() {
@@ -455,6 +477,12 @@ $("chatLoadBtn").addEventListener("click", async () => {
     state.existingChats = data.chats || [];
     renderDirectChatsSelect();
     renderExistingChatsSelect();
+    const sel = $("directChatSelect");
+    if (sel.value && !$("directManualTarget").value.trim()) {
+      const opt = sel.selectedOptions[0];
+      if (opt) $("directChatTargetLabel").textContent = `Sending to: ${opt.textContent} (${opt.value})`;
+      loadDirectChatHistory(sel.value);
+    }
     toast(`Loaded ${state.existingChats.length} chat(s)`);
   } catch (e) { toast(e.message); }
 });
@@ -466,7 +494,15 @@ $("directChatSelect").addEventListener("change", () => {
   if (opt) {
     $("directManualTarget").value = "";
     $("directChatTargetLabel").textContent = `Sending to: ${opt.textContent} (${opt.value})`;
-    $("directChatHistory").innerHTML = "";
+    loadDirectChatHistory(opt.value);
+  }
+});
+
+$("directManualTarget").addEventListener("change", () => {
+  const manual = $("directManualTarget").value.trim();
+  if (manual) {
+    $("directChatTargetLabel").textContent = `Sending to: ${manual}`;
+    loadDirectChatHistory(manual);
   }
 });
 

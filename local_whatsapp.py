@@ -24,7 +24,7 @@ MAX_WHATSAPP_CHARS = 4096
 
 
 def _unwrap_message(msg: Any, depth: int = 0) -> Any:
-    """Unwrap ephemeral, view-once, document-with-caption, and edited message containers."""
+    """Unwrap ephemeral, view-once, device-sent, album-child, and edited message containers."""
     if msg is None or depth > 5:
         return msg
     for field in (
@@ -33,6 +33,12 @@ def _unwrap_message(msg: Any, depth: int = 0) -> Any:
         "viewOnceMessageV2",
         "viewOnceMessageV2Extension",
         "documentWithCaptionMessage",
+        "deviceSentMessage",
+        "groupMentionedMessage",
+        "associatedChildMessage",
+        "botForwardedMessage",
+        "botInvokeMessage",
+        "spoilerMessage",
     ):
         if msg.HasField(field):
             inner = getattr(msg, field).message
@@ -45,9 +51,9 @@ def _unwrap_message(msg: Any, depth: int = 0) -> Any:
     return msg
 
 
-def extract_neonize_text(event: MessageEv, *, include_media_placeholders: bool = False) -> str:
-    """Extract text or captions (including ephemeral/media messages) from a neonize `MessageEv`."""
-    msg = _unwrap_message(event.Message)
+def extract_proto_text(proto_msg: Any, *, include_media_placeholders: bool = False) -> str:
+    """Extract text or captions from a raw WhatsApp protobuf Message."""
+    msg = _unwrap_message(proto_msg)
     if msg is None:
         return ""
     if msg.conversation:
@@ -60,6 +66,37 @@ def extract_neonize_text(event: MessageEv, *, include_media_placeholders: bool =
     if msg.HasField("videoMessage"):
         cap = msg.videoMessage.caption.strip()
         return f"[Video] {cap}".strip() if (cap or include_media_placeholders) else ""
+    if msg.HasField("ptvMessage"):
+        cap = msg.ptvMessage.caption.strip()
+        return f"[Video Note] {cap}".strip() if (cap or include_media_placeholders) else ""
+    if msg.HasField("eventMessage"):
+        ev_name = msg.eventMessage.name.strip()
+        return f"[Event] {ev_name}".strip() if ev_name else "[Event]"
+    if msg.HasField("groupInviteMessage"):
+        g_name = msg.groupInviteMessage.groupName.strip()
+        return f"[Group Invite] {g_name}".strip() if g_name else "[Group Invite]"
+    if msg.HasField("newsletterAdminInviteMessage"):
+        n_name = msg.newsletterAdminInviteMessage.newsletterName.strip()
+        return f"[Channel Invite] {n_name}".strip() if n_name else "[Channel Invite]"
+    if msg.HasField("buttonsMessage") and msg.buttonsMessage.contentText:
+        return msg.buttonsMessage.contentText.strip()
+    if msg.HasField("listMessage"):
+        desc = msg.listMessage.description.strip() or msg.listMessage.title.strip()
+        if desc:
+            return desc
+    if msg.HasField("templateMessage") and msg.templateMessage.HasField("hydratedTemplate"):
+        ht = msg.templateMessage.hydratedTemplate
+        txt = ht.hydratedContentText.strip() or ht.hydratedTitleText.strip()
+        if txt:
+            return txt
+    if msg.HasField("interactiveMessage"):
+        im = msg.interactiveMessage
+        txt = im.body.text.strip() or im.header.title.strip()
+        if txt:
+            return txt
+    if msg.HasField("productMessage"):
+        title = msg.productMessage.product.title.strip()
+        return f"[Product] {title}".strip() if title else "[Product]"
     if msg.HasField("documentMessage"):
         cap = msg.documentMessage.caption.strip()
         fname = msg.documentMessage.fileName.strip()
@@ -70,7 +107,7 @@ def extract_neonize_text(event: MessageEv, *, include_media_placeholders: bool =
     if include_media_placeholders:
         if msg.HasField("audioMessage"):
             return "[Voice Note]" if getattr(msg.audioMessage, "PTT", False) else "[Audio]"
-        if msg.HasField("stickerMessage"):
+        if msg.HasField("stickerMessage") or msg.HasField("lottieStickerMessage"):
             return "[Sticker]"
         if msg.HasField("locationMessage") or msg.HasField("liveLocationMessage"):
             return "[Location]"
@@ -78,7 +115,14 @@ def extract_neonize_text(event: MessageEv, *, include_media_placeholders: bool =
             return "[Contact]"
         if msg.HasField("pollCreationMessage") or msg.HasField("pollCreationMessageV2") or msg.HasField("pollCreationMessageV3"):
             return "[Poll]"
+        if msg.HasField("albumMessage"):
+            return "[Album]"
     return ""
+
+
+def extract_neonize_text(event: MessageEv, *, include_media_placeholders: bool = False) -> str:
+    """Extract text or captions (including ephemeral/media messages) from a neonize `MessageEv`."""
+    return extract_proto_text(event.Message, include_media_placeholders=include_media_placeholders)
 
 
 def extract_neonize_media_info(event: MessageEv) -> dict[str, Any] | None:
@@ -104,11 +148,21 @@ def extract_neonize_media_info(event: MessageEv) -> dict[str, Any] | None:
             "ext": ".mp4",
             "unwrapped": msg,
         }
+    if msg.HasField("ptvMessage"):
+        mime = getattr(msg.ptvMessage, "mimetype", "") or "video/mp4"
+        return {
+            "kind": "video",
+            "caption": msg.ptvMessage.caption.strip(),
+            "mimetype": mime,
+            "ext": ".mp4",
+            "unwrapped": msg,
+        }
     if msg.HasField("audioMessage"):
-        mime = getattr(msg.audioMessage, "mimetype", "") or "audio/ogg"
+        mime = getattr(msg.audioMessage, "mimetype", "") or "audio/ogg; codecs=opus"
         return {
             "kind": "audio",
             "ptt": bool(getattr(msg.audioMessage, "PTT", False)),
+            "seconds": int(getattr(msg.audioMessage, "seconds", 0) or 0),
             "caption": "",
             "mimetype": mime,
             "ext": ".mp3" if "mpeg" in mime or "mp3" in mime else ".ogg",

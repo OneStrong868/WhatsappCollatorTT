@@ -543,6 +543,117 @@ def test_extract_media_info_and_media_endpoint(tmp_path: Path) -> None:
     assert client.get("/api/media/nonexistent.jpg").status_code == 404
 
 
+def test_media_cache_pruning_history_sync_and_direct_persistence(tmp_path: Path, monkeypatch) -> None:
+    import os
+    from neonize.events import HistorySyncEv
+    from wa_service import EventBus, WhatsAppService
+
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    direct_path = tmp_path / "direct_messages.json"
+    monkeypatch.setenv("MEDIA_CACHE_DIR", str(media_dir))
+    monkeypatch.setenv("DIRECT_HISTORY_PATH", str(direct_path))
+
+    cfg = _make_settings(tmp_path)
+    store = SessionStore(cfg.session_db_path)
+    bus = EventBus()
+    svc = WhatsAppService(
+        cfg,
+        store,
+        CollatorStore(tmp_path / "collator.json"),
+        FakeAgyRunner(cfg, store),
+        bus,
+        call_store=CallStore(tmp_path / "calls.json"),
+    )
+
+    # 1. Media cache pruning deletes oldest files first
+    f1 = media_dir / "old.bin"
+    f2 = media_dir / "mid.bin"
+    f3 = media_dir / "new.bin"
+    f1.write_bytes(b"a" * 100)
+    f2.write_bytes(b"b" * 100)
+    f3.write_bytes(b"c" * 100)
+    os.utime(f1, (1000, 1000))
+    os.utime(f2, (2000, 2000))
+    os.utime(f3, (3000, 3000))
+
+    removed = svc.prune_media_cache(max_bytes=200)
+    assert removed == 1
+    assert not f1.exists()
+    assert f2.exists() and f3.exists()
+
+    # 2. HistorySyncEv populates group messages (chronological) and direct history
+    hs = HistorySyncEv()
+    g_conv = hs.Data.conversations.add()
+    g_conv.ID = "12345@g.us"
+    g_conv.name = "Dev Group"
+    m_late = g_conv.messages.add()
+    m_late.message.key.ID = "msg-2"
+    m_late.message.messageTimestamp = 2000
+    m_late.message.pushName = "Bob"
+    m_late.message.message.conversation = "Second"
+    m_early = g_conv.messages.add()
+    m_early.message.key.ID = "msg-1"
+    m_early.message.messageTimestamp = 1000
+    m_early.message.pushName = "Alice"
+    m_early.message.message.conversation = "First"
+
+    d_conv = hs.Data.conversations.add()
+    d_conv.ID = "15551234567@s.whatsapp.net"
+    dm = d_conv.messages.add()
+    dm.message.key.ID = "dm-1"
+    dm.message.key.fromMe = False
+    dm.message.messageTimestamp = 1500
+    dm.message.pushName = "Tester"
+    dm.message.message.conversation = "Hello from history"
+
+    added = svc.process_history_sync(None, hs)
+    assert added == 3
+    assert [m["data"]["text"] for m in bus.recent_group_messages] == ["First", "Second"]
+    assert svc.group_names["12345@g.us"] == "Dev Group"
+
+    # 3. Direct chat history persistence & API endpoint
+    svc.record_direct_message("15551234567@s.whatsapp.net", "Me", "Reply", True)
+    assert direct_path.exists()
+
+    app = create_app(
+        settings=cfg,
+        wa_client=FakeWhatsAppClient(),
+        runner=FakeAgyRunner(cfg, store),
+        wa_service=svc,
+    )
+    client = TestClient(app)
+    res = client.get("/api/whatsapp/direct/15551234567@s.whatsapp.net")
+    assert res.status_code == 200
+    msgs = res.json()["messages"]
+    assert [m["text"] for m in msgs] == ["Hello from history", "Reply"]
+
+
+def test_forwarded_and_wrapped_messages() -> None:
+    from neonize.events import MessageEv
+
+    ev_dev = MessageEv()
+    ev_dev.Message.deviceSentMessage.message.extendedTextMessage.text = "forwarded from phone"
+    assert extract_neonize_text(ev_dev) == "forwarded from phone"
+
+    ev_child = MessageEv()
+    ev_child.Message.associatedChildMessage.message.imageMessage.caption = "album photo"
+    assert extract_neonize_text(ev_child, include_media_placeholders=True) == "[Image] album photo"
+    info_child = extract_neonize_media_info(ev_child)
+    assert info_child is not None and info_child["kind"] == "image"
+
+    ev_ptv = MessageEv()
+    ev_ptv.Message.groupMentionedMessage.message.ptvMessage.caption = "clip"
+    assert extract_neonize_text(ev_ptv, include_media_placeholders=True) == "[Video Note] clip"
+    info_ptv = extract_neonize_media_info(ev_ptv)
+    assert info_ptv is not None and info_ptv["kind"] == "video"
+
+    ev_bot_fwd = MessageEv()
+    ev_bot_fwd.Message.botForwardedMessage.message.conversation = "bot forwarded"
+    assert extract_neonize_text(ev_bot_fwd) == "bot forwarded"
+
+
+
 
 
 

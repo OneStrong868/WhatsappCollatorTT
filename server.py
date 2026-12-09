@@ -59,6 +59,7 @@ EDITABLE_ENV_KEYS = [
     "AGY_TIMEOUT_SECONDS",
     "LOCAL_WA_DB_PATH",
     "LOCAL_ALLOW_SELF_CHAT",
+    "MEDIA_CACHE_MAX_MB",
 ]
 
 
@@ -288,13 +289,11 @@ def create_app(
     async def api_events() -> StreamingResponse:
         async def _stream() -> Any:
             yield f"event: status\ndata: {json.dumps(service.status_snapshot())}\n\n"
-            sub = bus.subscribe()
-            while True:
-                try:
-                    item = await asyncio.wait_for(sub.__anext__(), timeout=15.0)
-                    yield f"event: {item['type']}\ndata: {json.dumps(item)}\n\n"
-                except asyncio.TimeoutError:
+            async for item in bus.subscribe(heartbeat_seconds=15.0):
+                if item is None:
                     yield ": keepalive\n\n"
+                else:
+                    yield f"event: {item['type']}\ndata: {json.dumps(item)}\n\n"
 
         return StreamingResponse(
             _stream(),
@@ -337,6 +336,10 @@ def create_app(
             return {"chats": [asdict(c) for c in chats]}
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/whatsapp/direct/{jid}", dependencies=[Depends(require_admin)])
+    async def api_direct_history(jid: str) -> dict[str, Any]:
+        return {"jid": jid, "messages": service.get_direct_history(jid)}
 
     @app.post("/api/whatsapp/send", dependencies=[Depends(require_admin)])
     async def api_send_direct(body: DirectSendBody) -> dict[str, Any]:

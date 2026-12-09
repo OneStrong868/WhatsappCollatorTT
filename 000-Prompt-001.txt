@@ -1,0 +1,20 @@
+Build a complete WhatsApp Automation, Collator, and Antigravity (`agy`) Bridge project with three layers:
+
+1. **Python Backend & Webhook/Local Bridges (FastAPI + Uvicorn + `neonize`)**:
+   - `config.py`, `.env.example`, `requirements.txt`: Support both Official Meta WhatsApp Cloud API (`GET/POST /webhook` with `X-Hub-Signature-256`) and Twilio WhatsApp (`POST /twilio/webhook` with `X-Twilio-Signature`), plus `ALLOWED_SENDERS` phone allowlisting and optional `WEB_ADMIN_TOKEN` bearer auth.
+   - `agy_runner.py` & `session_store.py`: Forward direct messages to the local `agy` CLI (`agy -p <prompt> --output-format json --conversation <id>`) with persistent per-sender sessions and slash commands (`/new`, `/reset`, `/status`, `/mode`, `/help`).
+   - `collator_store.py`: Manage named group lists and trigger rules (`forward`, `digest`, `agy_reply`, `react_emoji`, `log_file`) in `collator_config.json`.
+   - `call_store.py`: Manage incoming call rules (auto-reject scopes, quiet hours, built-in hard-coded presets & custom auto-replies, and missed-call forwarding receivers) in `call_config.json`.
+   - `wa_service.py` & `server.py`: Own a single shared `neonize` client (`whatsapp_local.sqlite3`) and an SSE `EventBus` (`/api/events` with 15s keepalive inside `queue.get()`). Unwrap ephemeral/view-once/edited messages, download and forward actual images, audio/voice notes (upload via `client.upload` + `AudioMessage` with incoming `seconds`/`mimetype`/`PTT`, avoiding `ffmpeg`), video, and documents, and serve cached media via `GET /api/media/{filename}`. Include `CallOfferEv`/`CallTerminateEv` handling, `export_group_links.py` (admin group `https://...` URLs one per line), and `deploy/` templates for Nginx, Apache 2.4 (SSE `flushpackets=on`), and `systemd`.
+   - `setup_windows.ps1` & `setup_linux.sh`: Portable setup scripts that check Python 3.10+, `agy` CLI, `.venv` + `requirements.txt`, `.env`, and whether `whatsapp_local.sqlite3` is populated (`[C]ontinue / [B]ackup & start new / [S]kip`), allowing every step to be skipped.
+
+2. **Dynamic Web Control Panel (`web/index.html`, `web/styles.css`, `web/app.js`, zero build step)**:
+   - Top bar with live status pills and a top-right `README` button opening a modal rendering `README.md`.
+   - Tabs: **Connection & Bridge** (live QR via `@client.event.qr`, toggles, live activity), **Direct Chat** (filterable existing chats + manual phone/JID + send), **Group Lists & Collator** (one-at-a-time wizard, `Edit List` scrollable checkbox modal with `Save`/`Cancel` next to the list name, rule builder, and arrival-ordered Live List Stream with scrollbar, no auto-scroll by default, 60s fallback resync, and inline media previews), **Calls & Auto-Reject** (settings + live Incoming Call Popup modal), **Backup Group URLs** (`.txt` export & download), and **Settings & Console** (`.env` editor, `sessions.json`, `agy` tester, logs).
+
+3. **100% Native Standalone Android App (`android/` — Kotlin + Jetpack Compose + `whatsmeow` via `gomobile`, NO HTML/HTTP server or WebView)**:
+   - `android/go-wa-bridge/`: Go `whatsmeow` wrapper compiled with `gomobile bind` to `wa_bridge.aar` (`arm64-v8a`, `armeabi-v7a`). Supports QR + 8-digit phone-number pairing, `GetJoinedGroups` (merging `GetSubGroups` + persisted `HistorySync` `known_groups.json`), `GetExistingChats`, `SendText`, `SendMedia`, `SendReaction`, and `ExportGroupLinks`.
+   - `WhatsAppMonitorService`: Persistent Foreground Service (`dataSync`) with WakeLock, `BootReceiver` (`BOOT_COMPLETED`), and 15-min `WorkManager` watchdog. No AI and no call handling in the Android app.
+   - Jetpack Compose UI (`MainActivity.kt`): 4 tabs (**Connect**, **Direct Chat**, **Collator**, **Backup & Settings**), top-right `README` button, popup `GroupWizardDialog`, `EditListDialog` checkbox modal, arrival-ordered Live Stream (no auto-scroll by default) with media cache limit, and `.txt` export via Storage Access Framework.
+
+4. **Tests**: Include a `pytest` suite covering webhooks, `agy` commands, local message filtering, ephemeral/media extraction, collator CRUD, link export, call rules, and web API endpoints.
