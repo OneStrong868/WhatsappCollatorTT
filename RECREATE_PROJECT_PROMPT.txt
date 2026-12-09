@@ -1,0 +1,58 @@
+Build a complete, production-ready Python FastAPI + Web Control Panel **WhatsApp Collator & Automation Suite** using `neonize` (Linked Devices QR Code) with zero external AI/agy bridge dependencies.
+
+### 1. Core Architecture & File Layout
+- `config.py`: Load `.env` settings via `python-dotenv`, normalize phone numbers/JIDs (`normalize_phone`), parse booleans, and configure `PORT` (default `8000`), `MEDIA_CACHE_MAX_MB` (default `200`), `LOCAL_WA_DB_PATH` (`whatsapp_local.sqlite3`), `DIRECT_HISTORY_PATH` (`direct_messages.json`), `COLLATOR_CONFIG_PATH`, `CALL_CONFIG_PATH`, and optional `WEB_ADMIN_TOKEN`.
+- `session_store.py`: Thread-safe `DedupeCache` (bounded `OrderedDict`) to prevent duplicate message processing and self-send loops.
+- `local_whatsapp.py`:
+  - `_unwrap_message(msg, depth=0)`: Recursively unwrap `ephemeralMessage`, `viewOnceMessage`, `viewOnceMessageV2`, `viewOnceMessageV2Extension`, `documentWithCaptionMessage`, `deviceSentMessage`, `groupMentionedMessage`, `associatedChildMessage` (multi-media forwarded albums), `botForwardedMessage`, `botInvokeMessage`, `spoilerMessage`, and `editedMessage`.
+  - `extract_proto_text(proto_msg, include_media_placeholders=False)` & `extract_neonize_text(event, ...)`: Extract plain text, `extendedTextMessage`, captions, placeholders (`[Image]`, `[Video]`, `[Video Note]` for `ptvMessage`, `[Voice Note]`/`[Audio]` checking uppercase `PTT`, `[Document: <filename>]`, `[Sticker]` including `lottieStickerMessage`, `[Location]`, `[Contact]`, `[Poll]`, `[Album]`, `[Event]`, `[Group Invite]`, `[Channel Invite]`), plus interactive/business types (`buttonsMessage`, `listMessage`, `templateMessage`, `interactiveMessage`, `productMessage`).
+  - `extract_neonize_media_info(event)`: Return `{kind, caption, mimetype, ext, unwrapped, ptt, seconds, filename}` for `imageMessage`, `videoMessage`, `ptvMessage`, `audioMessage`, and `documentMessage`.
+- `collator_store.py`: JSON-persisted `CollatorStore` (`collator_config.json`) managing:
+  - Named `GroupList`s (`create_list`, `delete_list`, `add_group_to_list`, `set_list_groups`, `remove_group_from_list`).
+  - `CollatorRule`s binding a `GroupList` to one or more `RuleAction`s:
+    1. `forward`: Forward each new message (text & media) immediately to target receiver(s).
+    2. `digest`: Buffer messages and flush a periodic batch digest every `batch_minutes`.
+    3. `react_emoji`: React with an emoji on the triggering message.
+    4. `log_file`: Append triggering messages as JSONL to `collated_messages.jsonl`.
+- `call_store.py`: JSON-persisted `CallStore` (`call_config.json`) for incoming WhatsApp calls:
+  - Auto-reject toggle, scope (`all`, `unknown`, `specific`), specific numbers list, quiet hours (`HH:MM`–`HH:MM` including overnight ranges), auto-reply using built-in templates (`BUILTIN_CALL_REPLIES`) or custom text, missed-call forwarding to selected receivers, and bounded call history.
+- `export_group_links.py`: `collect_and_write_group_links(client, output_path)` iterating `client.get_joined_groups()`, fetching invite URLs for admin groups (`client.get_group_invite_link`), skipping non-admin groups (`GetGroupInviteLinkError`), and writing `https://chat.whatsapp.com/...` URLs one per line to `group_links.txt`.
+- `group_collator.py`: Helper functions `parse_receiver_input(raw)` (normalizing phone digits to `@s.whatsapp.net` or preserving `@g.us`/`@lid`) and `collect_existing_chats(client)` (Self-chat "Message Yourself", all joined groups, and contacts).
+- `wa_service.py`:
+  - `EventBus`: Thread-safe SSE pub/sub bus using `asyncio.wait_for(queue.get(), timeout=15.0)` inside `subscribe()` (yielding `None` for `: keepalive\n\n` heartbeats without cancelling the generator) and retaining `recent_activity`, `recent_logs`, and `recent_group_messages` (`deque(maxlen=300)`).
+  - `WhatsAppService`: Manages the single `neonize` `NewClient` in a background thread + dedicated `_worker_loop` asyncio thread:
+    - QR code generation (`@client.event.qr` -> `qr_to_data_url`).
+    - Group message processing in `_process_group_message`: resolve group name off the `neonize` callback thread (`asyncio.to_thread`), download media with a `30s` `asyncio.wait_for` timeout, save to `media_cache/`, run `prune_media_cache()` oldest-first whenever total size exceeds `MEDIA_CACHE_MAX_MB`, publish `group_message` to `EventBus`, and execute matching collator rules.
+    - Audio/Voice Note forwarding **without `ffmpeg`**: upload raw bytes via `client.upload(media_bytes)` and send `Message(audioMessage=AudioMessage(...))` directly via `client.send_message(...)`.
+    - `HistorySyncEv` handler (`@client.event(HistorySyncEv)`) populating missed group messages in chronological order into `EventBus.recent_group_messages` and missed 1:1 messages into persisted direct chat history without triggering live forwarding rules.
+    - Direct Chat persistence (`direct_messages.json`, up to 200 messages per chat) for both incoming/outgoing 1:1 messages and group chats.
+    - `CallOfferEv` / `CallTerminateEv` handlers with real-time UI popup support and interactive actions (`reject`, `reject_and_reply`, `reply_only`, `forward_alert`, `dismiss`).
+    - Wrap all `neonize` event callbacks in `try/except` with logging so callback errors never silently stall the client.
+- `server.py`: FastAPI application serving `web/` static files and REST/SSE endpoints (protected by optional `WEB_ADMIN_TOKEN`):
+  - `GET /health`, `GET /api/status`, `GET /api/events` (SSE), `POST /api/whatsapp/connect`, `POST /api/whatsapp/disconnect`, `GET /api/whatsapp/groups`, `GET /api/whatsapp/chats`, `GET /api/whatsapp/direct/{jid}`, `POST /api/whatsapp/send`.
+  - `POST /api/collator/toggle`, `GET /api/collator/state`, `GET /api/collator/stream/{list_name}`, CRUD for `/api/collator/lists` (including `PUT /api/collator/lists/{name}/groups`), CRUD/toggle for `/api/collator/rules`.
+  - `POST /api/export-links`, `GET /api/export-links/download`, `GET /api/media/{filename}`.
+  - `GET /api/calls/config`, `POST /api/calls/config`, `POST /api/calls/{call_id}/action`.
+  - `GET /api/config`, `POST /api/config`, `GET /api/readme`.
+  - On Windows (`__main__`): call `_disable_windows_quick_edit()` via `ctypes.windll.kernel32.SetConsoleMode` to clear `ENABLE_QUICK_EDIT_MODE` (preventing terminal clicks from freezing stdout/server), and auto-connect on startup (`AUTO_CONNECT=true`) when `whatsapp_local.sqlite3` already exists.
+
+### 2. Web Control Panel (`web/index.html`, `web/styles.css`, `web/app.js`)
+- Clean dark-mode responsive UI with top status pills (`WhatsApp`, `Collator`), top-right `README` modal button rendering `README.md`, and live toast notifications:
+  - **Tab 1 — Connection & Activity**: Connect/Disconnect, live QR code display, Collator on/off toggle, Live Activity & Server Logs feeds.
+  - **Tab 2 — Direct Chat**: Load and filter existing chats (groups + contacts) or enter a manual phone/JID, view persisted chat history when selecting a chat, and send messages in real time.
+  - **Tab 3 — Group Lists & Collator**:
+    - Create lists, step through joined groups one-by-one in a **Group List Wizard**, or click **Edit** on any list to open a scrollable, searchable checkbox modal (`PUT /api/collator/lists/{name}/groups`).
+    - Build trigger rules (`forward`, `digest`, `react_emoji`, `log_file`) with searchable multi-select receivers and manual phone/JID entry.
+    - **Live Collated List Stream (Arrival Order)**: Select a list to view incoming messages in exact arrival order (auto-scroll OFF by default), inline `<img>`, `<audio controls>`, `<video controls>`, and file download previews, plus SSE updates + 60s sync fallback.
+  - **Tab 4 — Calls**: Auto-reject settings, quiet hours, reply template selector, missed-call forward receivers, call history, and a live **Incoming Call Popup** modal.
+  - **Tab 5 — Backup & Settings**: Export admin group invite links (`group_links.txt` preview + download) and edit `.env` settings.
+
+### 3. Launchers, Setup, Deployment & Tests
+- `start_server.bat` and `start_server.sh`: Launch `server.py` directly using `.venv` Python.
+- `install_windows_startup.bat`: Register/uninstall a Windows Task Scheduler job (`WhatsAppCollatorServer`) to run `start_server.bat` on logon (or `AtStartup` when run as Administrator).
+- `setup_windows.ps1` and `setup_linux.sh`: Automated `.venv` creation, `requirements.txt` installation, `.env` initialization, and existing SQLite session check.
+- `deploy/`: `nginx.conf` (SSE `proxy_buffering off`), `apache.conf` (`flushpackets=on`), and `antigravity-whatsapp.service` (systemd).
+- `tests/test_bridge.py`: Comprehensive `pytest` suite covering message unwrapping (ephemeral, view-once, `deviceSentMessage`, `associatedChildMessage`, `ptvMessage`, `botForwardedMessage`), media metadata extraction, `CollatorStore` & `CallStore`, `HistorySyncEv` parsing, media cache pruning, `export_group_links`, and FastAPI endpoints.
+- `.gitignore`: Exclude `.venv/`, `.env`, `*.sqlite3*`, `sessions.json`, `collator_config.json`, `call_config.json`, `direct_messages.json`, `collated_messages.jsonl`, `group_links.txt`, and `media_cache/`.
+
+Implement all files cleanly, ensure all `pytest` tests pass, and verify the server starts and serves the Web UI cleanly.

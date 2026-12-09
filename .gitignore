@@ -3,6 +3,7 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+offline_packages/
 
 # Secrets & local runtime state (NEVER commit)
 .env

@@ -62,15 +62,37 @@ if (-not $pythonOk) {
     }
 }
 
-# --- Step 2: Antigravity CLI (agy) ---
-$agyCmd = Get-Command agy -ErrorAction SilentlyContinue
-if ($agyCmd) {
-    Write-Host "[OK] agy CLI found at $($agyCmd.Source)" -ForegroundColor Green
+# --- Step 2: ffmpeg & ffprobe ---
+$ffmpegDir = Join-Path $PSScriptRoot "offline_packages\ffmpeg"
+$hasFfmpeg = (Get-Command ffmpeg -ErrorAction SilentlyContinue) -and (Get-Command ffprobe -ErrorAction SilentlyContinue)
+if (-not $hasFfmpeg -and (Test-Path (Join-Path $ffmpegDir "ffmpeg.exe")) -and (Test-Path (Join-Path $ffmpegDir "ffprobe.exe"))) {
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    if ($userPath -notlike "*$ffmpegDir*") {
+        [Environment]::SetEnvironmentVariable("Path", "$ffmpegDir;$userPath", "User")
+    }
+    $env:PATH = "$ffmpegDir;$env:PATH"
+    $hasFfmpeg = $true
+}
+if ($hasFfmpeg) {
+    Write-Host "[OK] ffmpeg and ffprobe are available on PATH." -ForegroundColor Green
 } else {
-    $choice = Ask-Step "Step 2: Antigravity CLI (agy)" "agy CLI was not found on PATH. Open https://antigravity.google to install it?"
+    $choice = Ask-Step "Step 2: Install ffmpeg & ffprobe" "ffmpeg/ffprobe not found on PATH. Download Windows binaries into offline_packages\ffmpeg?"
     if ($choice -eq "yes") {
-        Start-Process "https://antigravity.google"
-        Read-Host "Install agy and sign in, then press Enter to continue"
+        New-Item -ItemType Directory -Force -Path $ffmpegDir | Out-Null
+        $zipPath = Join-Path $PSScriptRoot "offline_packages\ffmpeg.zip"
+        $tmpDir = Join-Path $PSScriptRoot "offline_packages\ffmpeg_tmp"
+        Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $zipPath -UseBasicParsing
+        Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force
+        Get-ChildItem -Path $tmpDir -Recurse -Include "ffmpeg.exe","ffprobe.exe" | ForEach-Object {
+            Copy-Item $_.FullName -Destination $ffmpegDir -Force
+        }
+        Remove-Item -Recurse -Force $tmpDir, $zipPath
+        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+        if ($userPath -notlike "*$ffmpegDir*") {
+            [Environment]::SetEnvironmentVariable("Path", "$ffmpegDir;$userPath", "User")
+        }
+        $env:PATH = "$ffmpegDir;$env:PATH"
+        Write-Host "[OK] Installed ffmpeg.exe & ffprobe.exe and added to User PATH." -ForegroundColor Green
     }
 }
 

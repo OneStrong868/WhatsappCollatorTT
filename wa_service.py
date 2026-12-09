@@ -285,62 +285,69 @@ class WhatsAppService:
 
         @client.event(MessageEv)
         def on_message(c: NewClient, event: MessageEv) -> None:
-            msg_id = event.Info.ID
-            if not self.seen_ids.add_if_new(msg_id) or self.sent_ids.contains(msg_id):
-                return
-
-            src = event.Info.MessageSource
-            text = extract_neonize_text(event, include_media_placeholders=True)
-            if not text:
-                return
-
-            if src.IsGroup:
-                group_jid = Jid2String(src.Chat)
-                group_name = self._resolve_group_name(c, src.Chat, group_jid)
-                sender_name = event.Info.Pushname or f"+{src.Sender.User}"
-                media_info = extract_neonize_media_info(event)
-                asyncio.run_coroutine_threadsafe(
-                    self._process_group_message(
-                        c, event, msg_id, group_jid, group_name, sender_name, text, media_info
-                    ),
-                    self._worker_loop,
-                )
-            else:
-                chat_jid = Jid2String(src.Chat)
-                sender_name = "Me" if src.IsFromMe else (event.Info.Pushname or f"+{src.Sender.User}")
-                self.record_direct_message(chat_jid, sender_name, text, src.IsFromMe)
-                self.bus.publish(
-                    "direct_message",
-                    {
-                        "chat_jid": chat_jid,
-                        "sender": sender_name,
-                        "is_from_me": src.IsFromMe,
-                        "text": text,
-                    },
-                )
-                if not self.bridge_enabled:
+            try:
+                msg_id = event.Info.ID
+                if not self.seen_ids.add_if_new(msg_id) or self.sent_ids.contains(msg_id):
                     return
-                chat_user = normalize_phone(src.Chat.User)
-                sender_user = normalize_phone(src.Sender.User)
-                if not should_process_local_message(
-                    is_group=False,
-                    is_from_me=src.IsFromMe,
-                    chat_user=chat_user,
-                    sender_user=sender_user,
-                    allow_self_chat=self.allow_self_chat,
-                    allowed_senders=self.settings.allowed_senders,
-                ):
+
+                src = event.Info.MessageSource
+                text = extract_neonize_text(event, include_media_placeholders=True)
+                if not text:
                     return
-                asyncio.run_coroutine_threadsafe(
-                    self._handle_local_bridge(c, src.Chat, chat_user, text),
-                    self._worker_loop,
-                )
+
+                if src.IsGroup:
+                    group_jid = Jid2String(src.Chat)
+                    sender_name = event.Info.Pushname or f"+{src.Sender.User}"
+                    media_info = extract_neonize_media_info(event)
+                    asyncio.run_coroutine_threadsafe(
+                        self._process_group_message(
+                            c, event, msg_id, group_jid, sender_name, text, media_info
+                        ),
+                        self._worker_loop,
+                    )
+                else:
+                    chat_jid = Jid2String(src.Chat)
+                    sender_name = "Me" if src.IsFromMe else (event.Info.Pushname or f"+{src.Sender.User}")
+                    self.record_direct_message(chat_jid, sender_name, text, src.IsFromMe)
+                    self.bus.publish(
+                        "direct_message",
+                        {
+                            "chat_jid": chat_jid,
+                            "sender": sender_name,
+                            "is_from_me": src.IsFromMe,
+                            "text": text,
+                        },
+                    )
+                    if not self.bridge_enabled:
+                        return
+                    chat_user = normalize_phone(src.Chat.User)
+                    sender_user = normalize_phone(src.Sender.User)
+                    if not should_process_local_message(
+                        is_group=False,
+                        is_from_me=src.IsFromMe,
+                        chat_user=chat_user,
+                        sender_user=sender_user,
+                        allow_self_chat=self.allow_self_chat,
+                        allowed_senders=self.settings.allowed_senders,
+                    ):
+                        return
+                    asyncio.run_coroutine_threadsafe(
+                        self._handle_local_bridge(c, src.Chat, chat_user, text),
+                        self._worker_loop,
+                    )
+            except Exception as exc:
+                logger.exception("Unhandled error in on_message: %s", exc)
+                self._emit_log("ERROR", f"Message handler error: {exc}")
 
         @client.event(HistorySyncEv)
         def on_history_sync(c: NewClient, event: HistorySyncEv) -> None:
-            added = self.process_history_sync(c, event)
-            if added:
-                self._emit_log("INFO", f"Synced {added} missed message(s) from WhatsApp history.")
+            try:
+                added = self.process_history_sync(c, event)
+                if added:
+                    self._emit_log("INFO", f"Synced {added} missed message(s) from WhatsApp history.")
+            except Exception as exc:
+                logger.exception("Unhandled error in on_history_sync: %s", exc)
+                self._emit_log("ERROR", f"History sync error: {exc}")
 
     def _require_connected(self) -> NewClient:
         if self._client is None or self.state != "connected":
@@ -728,11 +735,14 @@ class WhatsAppService:
         event: MessageEv,
         msg_id: str,
         group_jid: str,
-        group_name: str,
         sender_name: str,
         text: str,
         media_info: dict[str, Any] | None,
     ) -> None:
+        src = event.Info.MessageSource
+        group_name = await asyncio.to_thread(self._resolve_group_name, client, src.Chat, group_jid)
+        logger.info("Group msg [%s] %s: %s", group_name, sender_name, text[:80])
+
         media_bytes: bytes | None = None
         media_url: str | None = None
         media_kind: str | None = None
@@ -740,7 +750,10 @@ class WhatsAppService:
         if media_info is not None:
             media_kind = media_info["kind"]
             try:
-                media_bytes = await asyncio.to_thread(client.download_any, media_info["unwrapped"])
+                media_bytes = await asyncio.wait_for(
+                    asyncio.to_thread(client.download_any, media_info["unwrapped"]),
+                    timeout=30.0,
+                )
             except Exception as exc:
                 self._emit_log("WARNING", f"Failed downloading {media_kind} media: {exc}")
             if media_bytes:
@@ -769,7 +782,15 @@ class WhatsAppService:
         if not matches:
             return
         await self._execute_collator_matches(
-            client, event, group_jid, sender_name, text, matches, media_bytes=media_bytes, media_info=media_info
+            client,
+            event,
+            group_jid,
+            group_name,
+            sender_name,
+            text,
+            matches,
+            media_bytes=media_bytes,
+            media_info=media_info,
         )
 
     async def _execute_collator_matches(
@@ -777,6 +798,7 @@ class WhatsAppService:
         client: NewClient,
         event: MessageEv,
         group_jid: str,
+        group_name: str,
         sender_name: str,
         text: str,
         matches: list[tuple[Any, Any]],
@@ -785,8 +807,7 @@ class WhatsAppService:
         media_info: dict[str, Any] | None = None,
     ) -> None:
         src = event.Info.MessageSource
-        group_name = self._resolve_group_name(client, src.Chat, group_jid)
-        formatted = f"[{group_name}] {sender_name}: {text}"
+        formatted = f"[{group_name}]\n{sender_name}:\n\n{text}"
         self.bus.publish(
             "activity",
             {"kind": "collator_trigger", "group": group_name, "sender": sender_name, "text": text},
@@ -799,12 +820,14 @@ class WhatsAppService:
                         for rec in action.receivers:
                             if media_bytes and media_info:
                                 cap = media_info.get("caption") or ""
-                                media_caption = f"[{group_name}] {sender_name}" + (f": {cap}" if cap else "")
+                                media_caption = f"[{group_name}]\n{sender_name}" + (f":\n\n{cap}" if cap else "")
                                 await self._send_media_to_jid_str(
                                     client, rec.jid, media_bytes, media_info, media_caption
                                 )
+                                logger.info("Forwarded [%s] (%s) -> %s", group_name, media_info["kind"], rec.jid)
                             else:
                                 await self._send_text_to_jid_str(client, rec.jid, formatted)
+                                logger.info("Forwarded [%s] (text) -> %s", group_name, rec.jid)
                     elif action.action_type == "digest":
                         key = (rule.id, idx)
                         self.digest_buffers.setdefault(key, []).append(formatted)

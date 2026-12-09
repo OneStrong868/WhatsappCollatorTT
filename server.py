@@ -36,6 +36,10 @@ BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 ENV_PATH = BASE_DIR / ".env"
 
+_local_ffmpeg = BASE_DIR / "offline_packages" / "ffmpeg"
+if _local_ffmpeg.is_dir():
+    os.environ["PATH"] = f"{_local_ffmpeg}{os.pathsep}{os.environ.get('PATH', '')}"
+
 MASKED_ENV_KEYS = {
     "META_ACCESS_TOKEN",
     "META_APP_SECRET",
@@ -214,6 +218,7 @@ def create_app(
         )
 
     app = FastAPI(title="Antigravity WhatsApp Control Panel")
+    app.state.wa_service = service
 
     # --- Public Webhook & Health Routes ---
 
@@ -595,9 +600,32 @@ def create_app(
 
 app = create_app()
 
+def _disable_windows_quick_edit() -> None:
+    """Disable Windows Console QuickEdit Mode so clicking the terminal never freezes stdout/server."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        handle = k32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if k32.GetConsoleMode(handle, ctypes.byref(mode)):
+            new_mode = (mode.value & ~0x0040) | 0x0080  # clear ENABLE_QUICK_EDIT_MODE, set ENABLE_EXTENDED_FLAGS
+            k32.SetConsoleMode(handle, new_mode)
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     import uvicorn
 
+    _disable_windows_quick_edit()
     cfg = load_settings()
     host = os.getenv("HOST", "127.0.0.1")
+    auto_connect = os.getenv("AUTO_CONNECT", "true").strip().lower() in {"1", "true", "yes", "on"}
+    svc = getattr(app.state, "wa_service", None)
+    if auto_connect and svc is not None and svc.db_path.exists():
+        logger.info("Existing WhatsApp session found (%s); auto-connecting...", svc.db_path)
+        svc.connect()
     uvicorn.run("server:app", host=host, port=cfg.port, reload=False)
