@@ -653,6 +653,178 @@ def test_forwarded_and_wrapped_messages() -> None:
     assert extract_neonize_text(ev_bot_fwd) == "bot forwarded"
 
 
+def test_cross_group_dedupe_and_timestamp(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from neonize.events import MessageEv
+    from session_store import ContentDedupeCache
+    from wa_service import EventBus, WhatsAppService, _format_message_timestamp, compute_message_fingerprint
+
+    # 1. ContentDedupeCache TTL + release + persistence
+    dedupe_file = tmp_path / "forward_dedupe.json"
+    cache = ContentDedupeCache(persist_path=dedupe_file)
+    assert cache.claim_if_new("rec1:fp1", 60.0, now=1000.0)
+    assert not cache.claim_if_new("rec1:fp1", 60.0, now=1030.0)
+    assert cache.claim_if_new("rec1:fp1", 60.0, now=1061.0)
+    cache.release("rec1:fp1")
+    assert cache.claim_if_new("rec1:fp1", 60.0, now=1062.0)
+
+    # Reload from disk
+    reloaded_cache = ContentDedupeCache(persist_path=dedupe_file)
+    assert dedupe_file.exists()
+    assert reloaded_cache.claim_if_new("rec1:fp1", 60.0, now=9999999999.0)
+
+    # 2. Fingerprinting rules
+    assert compute_message_fingerprint("ok") is None
+    fp_a = compute_message_fingerprint("  Roadblock   at   Highway! \n")
+    fp_b = compute_message_fingerprint("roadblock at highway!")
+    assert fp_a is not None and fp_a == fp_b
+
+    fp_m1 = compute_message_fingerprint("[Image] cap1", media_bytes=b"same-image-bytes", media_info={"kind": "image"})
+    fp_m2 = compute_message_fingerprint("[Image] different", media_bytes=b"same-image-bytes", media_info={"kind": "image"})
+    assert fp_m1 is not None and fp_m1 == fp_m2
+
+    # 3. End-to-end _execute_collator_matches deduplication & timestamp
+    monkeypatch.setenv("MEDIA_CACHE_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("DIRECT_HISTORY_PATH", str(tmp_path / "direct.json"))
+    monkeypatch.setenv("FORWARD_DEDUPE_PATH", str(tmp_path / "svc_dedupe.json"))
+
+    cfg = _make_settings(tmp_path)
+    store = SessionStore(cfg.session_db_path)
+    c_store = CollatorStore(tmp_path / "collator.json")
+    c_store.add_group_to_list("Road", ChatTarget(jid="111@g.us", name="Group One"))
+    c_store.add_group_to_list("Road", ChatTarget(jid="222@g.us", name="Group Two"))
+    rule = c_store.add_rule(
+        "Road",
+        [
+            RuleAction(
+                action_type="forward",
+                receivers=[
+                    ChatTarget(jid="999@s.whatsapp.net", name="Alice"),
+                    ChatTarget(jid="888@s.whatsapp.net", name="Bob"),
+                ],
+            )
+        ],
+        dedupe_enabled=True,
+        dedupe_window_minutes=120,
+    )
+    assert rule.dedupe_enabled and rule.dedupe_window_minutes == 120
+
+    svc = WhatsAppService(cfg, store, c_store, FakeAgyRunner(cfg, store), EventBus(), call_store=CallStore(tmp_path / "calls.json"))
+    sent_messages: list[tuple[str, str]] = []
+
+    async def fake_send_text(_client, jid_str: str, text: str) -> None:
+        sent_messages.append((jid_str, text))
+
+    svc._send_text_to_jid_str = fake_send_text  # type: ignore[method-assign]
+
+    ev1 = MessageEv()
+    ev1.Info.Timestamp = 1700000000000
+    ev2 = MessageEv()
+    ev2.Info.Timestamp = 1700000060000
+    matches = c_store.get_matching_rules("111@g.us")
+    expected_ts = _format_message_timestamp(1700000000000)
+
+    # Default on startup: include_forward_metadata is False
+    assert svc.include_forward_metadata is False
+
+    async def _run_default() -> None:
+        await svc._execute_collator_matches(None, ev1, "111@g.us", "Group One", "John", "Police checkpoint near exit 5", matches)  # type: ignore[arg-type]
+        await svc._execute_collator_matches(None, ev2, "222@g.us", "Group Two", "Jane", "  police checkpoint   near exit 5 ", matches)  # type: ignore[arg-type]
+
+    asyncio.run(_run_default())
+    # Only 2 sends total (once to Alice, once to Bob), second group duplicate skipped, NO metadata header
+    assert len(sent_messages) == 2
+    assert sent_messages[0] == ("999@s.whatsapp.net", "Police checkpoint near exit 5")
+
+    # Toggle metadata ON via API and verify header + timestamp are attached
+    app = create_app(
+        settings=cfg,
+        wa_client=FakeWhatsAppClient(),
+        runner=FakeAgyRunner(cfg, store),
+        wa_service=svc,
+    )
+    client = TestClient(app)
+    res_meta = client.post("/api/collator/forward-metadata", json={"enabled": True})
+    assert res_meta.status_code == 200
+    assert res_meta.json()["include_forward_metadata"] is True
+
+    sent_messages.clear()
+
+    async def _run_with_meta() -> None:
+        await svc._execute_collator_matches(None, ev1, "111@g.us", "Group One", "John", "Another unique traffic alert", matches)  # type: ignore[arg-type]
+
+    asyncio.run(_run_with_meta())
+    assert len(sent_messages) == 2
+    assert expected_ts in sent_messages[0][1]
+    assert "[Group One] (" in sent_messages[0][1]
+    assert "John:\n\nAnother unique traffic alert" in sent_messages[0][1]
+
+
+def test_media_forwarding_direct_upload_and_no_placeholder_fallback(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from neonize.events import MessageEv
+    from wa_service import EventBus, WhatsAppService
+
+    monkeypatch.setenv("MEDIA_CACHE_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("DIRECT_HISTORY_PATH", str(tmp_path / "direct.json"))
+    monkeypatch.setenv("FORWARD_DEDUPE_PATH", str(tmp_path / "dedupe.json"))
+
+    cfg = _make_settings(tmp_path)
+    store = SessionStore(cfg.session_db_path)
+    c_store = CollatorStore(tmp_path / "collator.json")
+    c_store.add_group_to_list("Media", ChatTarget(jid="111@g.us", name="Media Group"))
+    c_store.add_rule(
+        "Media",
+        [RuleAction(action_type="forward", receivers=[ChatTarget(jid="999@s.whatsapp.net", name="Dest")])],
+    )
+
+    svc = WhatsAppService(cfg, store, c_store, FakeAgyRunner(cfg, store), EventBus(), call_store=CallStore(tmp_path / "calls.json"))
+    uploaded_calls: list[tuple[bytes, object]] = []
+    sent_protos: list[object] = []
+
+    class FakeMediaClient:
+        def upload(self, data: bytes, media_type=None):
+            uploaded_calls.append((data, media_type))
+            return SimpleNamespace(
+                url="https://mmg.whatsapp.net/test",
+                DirectPath="/v/test",
+                FileEncSHA256=b"1234",
+                FileLength=len(data),
+                FileSHA256=b"5678",
+                MediaKey=b"key",
+            )
+
+        def send_message(self, _jid, msg):
+            sent_protos.append(msg)
+            return SimpleNamespace(ID="sent-media-1")
+
+    ev = MessageEv()
+    ev.Info.Timestamp = 1700000000000
+    ev.Message.imageMessage.caption = "look here"
+    media_info = extract_neonize_media_info(ev)
+    matches = c_store.get_matching_rules("111@g.us")
+    fake_client = FakeMediaClient()
+
+    async def _run() -> None:
+        # 1. If media download failed (media_bytes=None), do NOT send "[Image]" placeholder and release dedupe key
+        await svc._execute_collator_matches(
+            fake_client, ev, "111@g.us", "Media Group", "Alice", "[Image] look here", matches, media_bytes=None, media_info=media_info  # type: ignore[arg-type]
+        )
+        assert len(sent_protos) == 0
+
+        # 2. When media_bytes is present, upload + send actual ImageMessage with raw caption (metadata OFF)
+        await svc._execute_collator_matches(
+            fake_client, ev, "111@g.us", "Media Group", "Alice", "[Image] look here", matches, media_bytes=b"imgbytes", media_info=media_info  # type: ignore[arg-type]
+        )
+
+    asyncio.run(_run())
+    assert len(uploaded_calls) == 1
+    assert len(sent_protos) == 1
+    proto_msg = sent_protos[0]
+    assert proto_msg.HasField("imageMessage")  # type: ignore[attr-defined]
+    assert proto_msg.imageMessage.caption == "look here"  # type: ignore[attr-defined]
+
+
 
 
 

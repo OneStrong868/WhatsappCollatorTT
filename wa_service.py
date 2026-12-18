@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import logging
 import os
+import re
 import threading
 import time
 from collections import deque
@@ -41,7 +43,7 @@ from local_whatsapp import (
     extract_proto_text,
     should_process_local_message,
 )
-from session_store import DedupeCache, SessionStore
+from session_store import ContentDedupeCache, DedupeCache, SessionStore
 from whatsapp_client import split_message
 
 logger = logging.getLogger("wa_service")
@@ -54,6 +56,46 @@ def qr_to_data_url(code: str) -> str:
     img.save(buf, format="PNG")
     encoded = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/png;base64,{encoded}"
+
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\ufeff]")
+
+
+def _format_message_timestamp(raw_ts: int | float | None) -> str:
+    """Format a WhatsApp message timestamp (seconds or milliseconds) in local time."""
+    if raw_ts and raw_ts > 0:
+        seconds = raw_ts / 1000.0 if raw_ts > 1e11 else float(raw_ts)
+        dt = datetime.fromtimestamp(seconds, tz=timezone.utc).astimezone()
+    else:
+        dt = datetime.now().astimezone()
+    return dt.strftime("%Y-%m-%d %I:%M:%S %p")
+
+
+def compute_message_fingerprint(
+    text: str,
+    media_bytes: bytes | None = None,
+    media_info: dict[str, Any] | None = None,
+) -> str | None:
+    """Return a normalized content fingerprint for cross-group deduplication."""
+    if media_bytes:
+        digest = hashlib.sha256(media_bytes).hexdigest()
+        kind = (media_info or {}).get("kind", "bin")
+        return f"media:{kind}:{digest}"
+
+    if media_info:
+        unwrapped = media_info.get("unwrapped")
+        if unwrapped is not None:
+            for field in ("imageMessage", "videoMessage", "ptvMessage", "audioMessage", "documentMessage"):
+                if unwrapped.HasField(field):
+                    file_sha = getattr(getattr(unwrapped, field), "fileSHA256", b"")
+                    if file_sha:
+                        return f"media-sha:{hashlib.sha256(file_sha).hexdigest()}"
+
+    cleaned = _ZERO_WIDTH_RE.sub("", text or "")
+    normalized = re.sub(r"\s+", " ", cleaned.strip().lower())
+    if len(normalized) < 10:
+        return None
+    return f"text:{hashlib.sha256(normalized.encode('utf-8')).hexdigest()}"
 
 
 class EventBus:
@@ -140,9 +182,12 @@ class WhatsAppService:
         self.last_error: str | None = None
         self.bridge_enabled: bool = _parse_bool(os.getenv("BRIDGE_ENABLED"), False)
         self.collator_enabled: bool = True
+        self.include_forward_metadata: bool = False
 
         self.seen_ids = DedupeCache()
         self.sent_ids = DedupeCache()
+        dedupe_path_env = os.getenv("FORWARD_DEDUPE_PATH", "forward_dedupe.json")
+        self.forward_dedupe = ContentDedupeCache(persist_path=Path(dedupe_path_env) if dedupe_path_env else None)
         self.group_names: dict[str, str] = {}
         self.digest_buffers: dict[tuple[str, int], list[str]] = {}
         self.digest_last_flush: dict[tuple[str, int], float] = {}
@@ -164,6 +209,7 @@ class WhatsAppService:
             "state": self.state,
             "bridge_enabled": self.bridge_enabled,
             "collator_enabled": self.collator_enabled,
+            "include_forward_metadata": self.include_forward_metadata,
             "has_qr": self.last_qr_data_url is not None and self.state == "qr_ready",
             "qr_data_url": self.last_qr_data_url if self.state == "qr_ready" else None,
             "last_error": self.last_error,
@@ -179,7 +225,7 @@ class WhatsAppService:
 
     def connect(self) -> dict[str, Any]:
         """Start the neonize client in a background thread if not already running."""
-        if self._conn_thread and self._conn_thread.is_alive():
+        if self._conn_thread and self._conn_thread.is_alive() and self.state in {"connecting", "qr_ready", "connected"}:
             return self.status_snapshot()
 
         self.last_error = None
@@ -196,9 +242,11 @@ class WhatsAppService:
                 client.connect()
             except Exception as exc:
                 self.last_error = str(exc)
-                self.state = "disconnected"
                 self._emit_log("ERROR", f"WhatsApp connection error: {exc}")
-                self._emit_status()
+            finally:
+                if self._client is client:
+                    self.state = "disconnected"
+                    self._emit_status()
 
         self._conn_thread = threading.Thread(target=_run, daemon=True)
         self._conn_thread.start()
@@ -206,11 +254,20 @@ class WhatsAppService:
 
     def disconnect(self) -> dict[str, Any]:
         """Disconnect the active neonize client."""
-        if self._client is not None:
-            try:
-                self._client.disconnect()
-            except Exception as exc:
-                logger.debug("Disconnect error: %s", exc)
+        client = self._client
+        thread = self._conn_thread
+        self._client = None
+        self._conn_thread = None
+        if client is not None:
+            for method_name in ("disconnect", "stop"):
+                fn = getattr(client, method_name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception as exc:
+                        logger.debug("%s error: %s", method_name, exc)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
         self.state = "disconnected"
         self.last_qr_data_url = None
         self._emit_log("INFO", "Disconnected local WhatsApp client.")
@@ -686,23 +743,59 @@ class WhatsAppService:
         media_info: dict[str, Any],
         header_caption: str,
     ) -> None:
+        from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import (
+            AudioMessage,
+            DocumentMessage,
+            ImageMessage,
+            Message,
+            VideoMessage,
+        )
+        from neonize.utils.enum import MediaType
+
         user, _, server = jid_str.partition("@")
         target_jid = build_jid(user.partition(":")[0], server or "s.whatsapp.net")
         kind = media_info["kind"]
+        caption_val = header_caption or None
         resp = None
-        if kind == "image":
-            resp = await asyncio.to_thread(
-                client.send_image, target_jid, media_bytes, caption=header_caption
-            )
-        elif kind == "video":
-            resp = await asyncio.to_thread(
-                client.send_video, target_jid, media_bytes, caption=header_caption
-            )
-        elif kind == "audio":
-            from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import AudioMessage, Message
 
-            await self._send_text(client, target_jid, header_caption)
-            upload = await asyncio.to_thread(client.upload, media_bytes)
+        if kind == "image":
+            upload = await asyncio.to_thread(client.upload, media_bytes, MediaType.MediaImage)
+            msg = Message(
+                imageMessage=ImageMessage(
+                    URL=upload.url,
+                    caption=caption_val,
+                    directPath=upload.DirectPath,
+                    fileEncSHA256=upload.FileEncSHA256,
+                    fileLength=upload.FileLength,
+                    fileSHA256=upload.FileSHA256,
+                    mediaKey=upload.MediaKey,
+                    mimetype=media_info.get("mimetype", "image/jpeg"),
+                    JPEGThumbnail=media_info.get("thumbnail") or b"",
+                )
+            )
+            resp = await asyncio.to_thread(client.send_message, target_jid, msg)
+        elif kind == "video":
+            upload = await asyncio.to_thread(client.upload, media_bytes, MediaType.MediaVideo)
+            msg = Message(
+                videoMessage=VideoMessage(
+                    URL=upload.url,
+                    caption=caption_val,
+                    seconds=int(media_info.get("seconds", 0)),
+                    gifPlayback=bool(media_info.get("gif_playback", False)),
+                    directPath=upload.DirectPath,
+                    fileEncSHA256=upload.FileEncSHA256,
+                    fileLength=upload.FileLength,
+                    fileSHA256=upload.FileSHA256,
+                    mediaKey=upload.MediaKey,
+                    mimetype=media_info.get("mimetype", "video/mp4"),
+                    JPEGThumbnail=media_info.get("thumbnail") or b"",
+                )
+            )
+            resp = await asyncio.to_thread(client.send_message, target_jid, msg)
+        elif kind == "audio":
+            if header_caption:
+                await self._send_text(client, target_jid, header_caption)
+            upload = await asyncio.to_thread(client.upload, media_bytes, MediaType.MediaAudio)
             audio_msg = Message(
                 audioMessage=AudioMessage(
                     URL=upload.url,
@@ -718,14 +811,21 @@ class WhatsAppService:
             )
             resp = await asyncio.to_thread(client.send_message, target_jid, audio_msg)
         elif kind == "document":
-            resp = await asyncio.to_thread(
-                client.send_document,
-                target_jid,
-                media_bytes,
-                caption=header_caption,
-                filename=media_info.get("filename"),
-                mimetype=media_info.get("mimetype"),
+            upload = await asyncio.to_thread(client.upload, media_bytes, MediaType.MediaDocument)
+            doc_msg = Message(
+                documentMessage=DocumentMessage(
+                    URL=upload.url,
+                    caption=caption_val,
+                    fileName=media_info.get("filename") or "document",
+                    directPath=upload.DirectPath,
+                    fileEncSHA256=upload.FileEncSHA256,
+                    fileLength=upload.FileLength,
+                    fileSHA256=upload.FileSHA256,
+                    mediaKey=upload.MediaKey,
+                    mimetype=media_info.get("mimetype", "application/octet-stream"),
+                )
             )
+            resp = await asyncio.to_thread(client.send_message, target_jid, doc_msg)
         if resp is not None and getattr(resp, "ID", ""):
             self.sent_ids.add_if_new(resp.ID)
 
@@ -749,19 +849,26 @@ class WhatsAppService:
 
         if media_info is not None:
             media_kind = media_info["kind"]
-            try:
-                media_bytes = await asyncio.wait_for(
-                    asyncio.to_thread(client.download_any, media_info["unwrapped"]),
-                    timeout=30.0,
-                )
-            except Exception as exc:
-                self._emit_log("WARNING", f"Failed downloading {media_kind} media: {exc}")
+            for dl_target in (media_info["unwrapped"], event.Message):
+                if dl_target is None:
+                    continue
+                try:
+                    media_bytes = await asyncio.wait_for(
+                        asyncio.to_thread(client.download_any, dl_target),
+                        timeout=30.0,
+                    )
+                    if media_bytes:
+                        break
+                except Exception as exc:
+                    self._emit_log("WARNING", f"Failed downloading {media_kind} media: {exc}")
             if media_bytes:
                 safe_id = "".join(ch for ch in msg_id if ch.isalnum() or ch in "-_") or "media"
                 fname = f"{safe_id}{media_info.get('ext', '.bin')}"
                 (self.media_dir / fname).write_bytes(media_bytes)
                 self.prune_media_cache()
                 media_url = f"/api/media/{fname}"
+            else:
+                self._emit_log("WARNING", f"No media bytes downloaded for {media_kind} ({msg_id}); cannot forward media file.")
 
         self.bus.publish(
             "group_message",
@@ -807,30 +914,61 @@ class WhatsAppService:
         media_info: dict[str, Any] | None = None,
     ) -> None:
         src = event.Info.MessageSource
-        formatted = f"[{group_name}]\n{sender_name}:\n\n{text}"
+        ts_label = _format_message_timestamp(getattr(event.Info, "Timestamp", 0))
+        formatted = f"[{group_name}] ({ts_label})\n{sender_name}:\n\n{text}"
+        forward_text = formatted if self.include_forward_metadata else text
+        fp = compute_message_fingerprint(text, media_bytes, media_info)
         self.bus.publish(
             "activity",
             {"kind": "collator_trigger", "group": group_name, "sender": sender_name, "text": text},
         )
 
         for gl, rule in matches:
+            dedupe_ttl = max(0, int(getattr(rule, "dedupe_window_minutes", 120))) * 60
+            dedupe_on = bool(getattr(rule, "dedupe_enabled", True)) and dedupe_ttl > 0 and fp is not None
             for idx, action in enumerate(rule.actions):
                 try:
                     if action.action_type == "forward":
                         for rec in action.receivers:
-                            if media_bytes and media_info:
-                                cap = media_info.get("caption") or ""
-                                media_caption = f"[{group_name}]\n{sender_name}" + (f":\n\n{cap}" if cap else "")
-                                await self._send_media_to_jid_str(
-                                    client, rec.jid, media_bytes, media_info, media_caption
-                                )
-                                logger.info("Forwarded [%s] (%s) -> %s", group_name, media_info["kind"], rec.jid)
-                            else:
-                                await self._send_text_to_jid_str(client, rec.jid, formatted)
-                                logger.info("Forwarded [%s] (text) -> %s", group_name, rec.jid)
+                            dedupe_key = f"{rec.jid}:{fp}" if dedupe_on else ""
+                            if dedupe_key and not self.forward_dedupe.claim_if_new(dedupe_key, dedupe_ttl):
+                                logger.info("Skipped duplicate [%s] -> %s", group_name, rec.jid)
+                                continue
+                            try:
+                                if media_info is not None:
+                                    if not media_bytes:
+                                        if dedupe_key:
+                                            self.forward_dedupe.release(dedupe_key)
+                                        self._emit_log(
+                                            "WARNING",
+                                            f"Skipped forwarding {media_info['kind']} from [{group_name}] (download failed).",
+                                        )
+                                        continue
+                                    cap = media_info.get("caption") or ""
+                                    if self.include_forward_metadata:
+                                        media_caption = f"[{group_name}] ({ts_label})\n{sender_name}" + (
+                                            f":\n\n{cap}" if cap else ""
+                                        )
+                                    else:
+                                        media_caption = cap
+                                    await self._send_media_to_jid_str(
+                                        client, rec.jid, media_bytes, media_info, media_caption
+                                    )
+                                    logger.info("Forwarded [%s] (%s) -> %s", group_name, media_info["kind"], rec.jid)
+                                else:
+                                    await self._send_text_to_jid_str(client, rec.jid, forward_text)
+                                    logger.info("Forwarded [%s] (text) -> %s", group_name, rec.jid)
+                            except Exception:
+                                if dedupe_key:
+                                    self.forward_dedupe.release(dedupe_key)
+                                raise
                     elif action.action_type == "digest":
+                        digest_key = f"digest:{rule.id}:{idx}:{fp}" if dedupe_on else ""
+                        if digest_key and not self.forward_dedupe.claim_if_new(digest_key, dedupe_ttl):
+                            logger.info("Skipped duplicate digest item [%s]", group_name)
+                            continue
                         key = (rule.id, idx)
-                        self.digest_buffers.setdefault(key, []).append(formatted)
+                        self.digest_buffers.setdefault(key, []).append(forward_text)
                         self.digest_last_flush.setdefault(key, time.monotonic())
                     elif action.action_type == "agy_reply":
                         prompt = f"{action.agy_prompt_prefix}\n\n{formatted}"

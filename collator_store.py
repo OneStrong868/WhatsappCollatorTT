@@ -55,6 +55,8 @@ class CollatorRule:
     list_name: str
     actions: list[RuleAction] = field(default_factory=list)
     enabled: bool = True
+    dedupe_enabled: bool = True
+    dedupe_window_minutes: int = 120
 
 
 class CollatorStore:
@@ -105,6 +107,8 @@ class CollatorStore:
                     list_name=rdata["list_name"],
                     actions=actions,
                     enabled=bool(rdata.get("enabled", True)),
+                    dedupe_enabled=bool(rdata.get("dedupe_enabled", True)),
+                    dedupe_window_minutes=max(0, int(rdata.get("dedupe_window_minutes", 120))),
                 )
             )
 
@@ -120,6 +124,8 @@ class CollatorStore:
                     "id": r.id,
                     "list_name": r.list_name,
                     "enabled": r.enabled,
+                    "dedupe_enabled": r.dedupe_enabled,
+                    "dedupe_window_minutes": r.dedupe_window_minutes,
                     "actions": [
                         {
                             "action_type": a.action_type,
@@ -187,10 +193,24 @@ class CollatorStore:
         self.save()
         return True
 
-    def add_rule(self, list_name: str, actions: list[RuleAction]) -> CollatorRule:
+    def add_rule(
+        self,
+        list_name: str,
+        actions: list[RuleAction],
+        *,
+        dedupe_enabled: bool = True,
+        dedupe_window_minutes: int = 120,
+    ) -> CollatorRule:
         if list_name not in self.lists:
             raise KeyError(f"Unknown group list: {list_name}")
-        rule = CollatorRule(id=str(uuid.uuid4())[:8], list_name=list_name, actions=actions, enabled=True)
+        rule = CollatorRule(
+            id=str(uuid.uuid4())[:8],
+            list_name=list_name,
+            actions=actions,
+            enabled=True,
+            dedupe_enabled=dedupe_enabled,
+            dedupe_window_minutes=max(0, int(dedupe_window_minutes)),
+        )
         self.rules.append(rule)
         self.save()
         return rule

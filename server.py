@@ -96,6 +96,8 @@ class RuleActionBody(BaseModel):
 class CreateRuleBody(BaseModel):
     list_name: str
     actions: list[RuleActionBody]
+    dedupe_enabled: bool = True
+    dedupe_window_minutes: int = 120
 
 
 class AgyTestBody(BaseModel):
@@ -326,6 +328,12 @@ def create_app(
         service._emit_status()
         return service.status_snapshot()
 
+    @app.post("/api/collator/forward-metadata", dependencies=[Depends(require_admin)])
+    async def api_toggle_forward_metadata(body: ToggleBody) -> dict[str, Any]:
+        service.include_forward_metadata = body.enabled
+        service._emit_status()
+        return service.status_snapshot()
+
     @app.get("/api/whatsapp/groups", dependencies=[Depends(require_admin)])
     async def api_joined_groups() -> dict[str, Any]:
         try:
@@ -386,6 +394,8 @@ def create_app(
                     "id": r.id,
                     "list_name": r.list_name,
                     "enabled": r.enabled,
+                    "dedupe_enabled": r.dedupe_enabled,
+                    "dedupe_window_minutes": r.dedupe_window_minutes,
                     "actions": [asdict(a) for a in r.actions],
                 }
                 for r in c_store.rules
@@ -453,12 +463,19 @@ def create_app(
                 )
             )
         try:
-            rule = c_store.add_rule(body.list_name, actions)
+            rule = c_store.add_rule(
+                body.list_name,
+                actions,
+                dedupe_enabled=body.dedupe_enabled,
+                dedupe_window_minutes=body.dedupe_window_minutes,
+            )
             service._emit_status()
             return {
                 "id": rule.id,
                 "list_name": rule.list_name,
                 "enabled": rule.enabled,
+                "dedupe_enabled": rule.dedupe_enabled,
+                "dedupe_window_minutes": rule.dedupe_window_minutes,
                 "actions": [asdict(act) for act in rule.actions],
             }
         except KeyError as exc:
@@ -628,4 +645,4 @@ if __name__ == "__main__":
     if auto_connect and svc is not None and svc.db_path.exists():
         logger.info("Existing WhatsApp session found (%s); auto-connecting...", svc.db_path)
         svc.connect()
-    uvicorn.run("server:app", host=host, port=cfg.port, reload=False)
+    uvicorn.run(app, host=host, port=cfg.port, reload=False)

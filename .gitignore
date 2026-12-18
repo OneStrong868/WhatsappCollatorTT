@@ -15,5 +15,6 @@ collator_config.json
 call_config.json
 collated_messages.jsonl
 direct_messages.json
+forward_dedupe.json
 group_links.txt
 media_cache/

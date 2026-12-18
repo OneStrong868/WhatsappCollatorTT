@@ -136,6 +136,7 @@ def extract_neonize_media_info(event: MessageEv) -> dict[str, Any] | None:
             "kind": "image",
             "caption": msg.imageMessage.caption.strip(),
             "mimetype": mime,
+            "thumbnail": getattr(msg.imageMessage, "JPEGThumbnail", b"") or b"",
             "ext": ".png" if "png" in mime else ".webp" if "webp" in mime else ".jpg",
             "unwrapped": msg,
         }
@@ -145,6 +146,9 @@ def extract_neonize_media_info(event: MessageEv) -> dict[str, Any] | None:
             "kind": "video",
             "caption": msg.videoMessage.caption.strip(),
             "mimetype": mime,
+            "seconds": int(getattr(msg.videoMessage, "seconds", 0) or 0),
+            "gif_playback": bool(getattr(msg.videoMessage, "gifPlayback", False)),
+            "thumbnail": getattr(msg.videoMessage, "JPEGThumbnail", b"") or b"",
             "ext": ".mp4",
             "unwrapped": msg,
         }
@@ -154,6 +158,9 @@ def extract_neonize_media_info(event: MessageEv) -> dict[str, Any] | None:
             "kind": "video",
             "caption": msg.ptvMessage.caption.strip(),
             "mimetype": mime,
+            "seconds": int(getattr(msg.ptvMessage, "seconds", 0) or 0),
+            "gif_playback": bool(getattr(msg.ptvMessage, "gifPlayback", False)),
+            "thumbnail": getattr(msg.ptvMessage, "JPEGThumbnail", b"") or b"",
             "ext": ".mp4",
             "unwrapped": msg,
         }

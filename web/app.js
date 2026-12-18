@@ -79,6 +79,9 @@ function applyStatus(s) {
   $("collatorStatusPill").textContent = `Collator: ${s.collator_enabled ? "on" : "off"}`;
   $("collatorStatusPill").className = "pill " + (s.collator_enabled ? "pill-ok" : "pill-muted");
   $("collatorToggle").checked = Boolean(s.collator_enabled);
+  if ($("forwardMetadataToggle")) {
+    $("forwardMetadataToggle").checked = Boolean(s.include_forward_metadata);
+  }
 
   if (s.qr_data_url && s.state === "qr_ready") {
     $("qrImg").src = s.qr_data_url;
@@ -182,6 +185,10 @@ $("bridgeToggle").addEventListener("change", async (e) => {
 
 $("collatorToggle").addEventListener("change", async (e) => {
   applyStatus(await api("/api/collator/toggle", { method: "POST", body: JSON.stringify({ enabled: e.target.checked }) }));
+});
+
+$("forwardMetadataToggle").addEventListener("change", async (e) => {
+  applyStatus(await api("/api/collator/forward-metadata", { method: "POST", body: JSON.stringify({ enabled: e.target.checked }) }));
 });
 
 // --- Collator: Lists & Wizard ---
@@ -684,8 +691,14 @@ $("saveRuleBtn").addEventListener("click", async () => {
     log_path: $("optLogPath")?.value || "collated_messages.jsonl",
   }));
 
+  const dedupe_enabled = Boolean($("ruleDedupeToggle")?.checked);
+  const dedupe_window_minutes = Math.max(1, Number($("ruleDedupeMinutes")?.value || 120));
+
   try {
-    await api("/api/collator/rules", { method: "POST", body: JSON.stringify({ list_name, actions }) });
+    await api("/api/collator/rules", {
+      method: "POST",
+      body: JSON.stringify({ list_name, actions, dedupe_enabled, dedupe_window_minutes }),
+    });
     toast("Saved trigger rule!");
     refreshCollator();
   } catch (e) { toast(e.message); }
@@ -697,11 +710,12 @@ function renderRules() {
   container.innerHTML = rules.length ? "" : '<p class="muted">No rules configured yet.</p>';
   rules.forEach((r) => {
     const acts = r.actions.map((a) => a.action_type).join(", ");
+    const dedupeTag = r.dedupe_enabled !== false ? `dedupe ${r.dedupe_window_minutes || 120}m` : "no dedupe";
     const card = document.createElement("div");
     card.className = "item-card";
     card.innerHTML = `
       <div class="item-card-head">
-        <span><strong>${escapeHtml(r.list_name)}</strong> → [${escapeHtml(acts)}]</span>
+        <span><strong>${escapeHtml(r.list_name)}</strong> → [${escapeHtml(acts)}] <span class="muted">(${escapeHtml(dedupeTag)})</span></span>
         <div class="btn-row">
           <button class="btn btn-sm" data-toggle-rule="${r.id}" data-next="${!r.enabled}">${r.enabled ? "Disable" : "Enable"}</button>
           <button class="btn btn-sm btn-danger" data-del-rule="${r.id}">Delete</button>
